@@ -4,11 +4,11 @@
 //!
 //! 用法:
 //! ```bash
-//! cargo build --release                     # 先构建 ser2mcp 本体
-//! cargo run --release --example latency_probe -- COM27 [baudrate] [idle_ms] [iters]
-//! cargo run --release --example latency_probe -- bench  COM27 [baudrate] [idle_ms] [iters] [read_timeout_ms]
+//! cargo build --locked --release                     # 先构建 ser2mcp 本体
+//! cargo run --locked --release --example latency_probe -- COM27 [baudrate] [idle_ms] [iters]
+//! cargo run --locked --release --example latency_probe -- bench  COM27 [baudrate] [idle_ms] [iters] [read_timeout_ms]
 //! # read_timeout_ms 缺省时使用 ser2mcp 服务端默认值，也可显式传入（如 100 / 1000）做对比
-//! cargo run --release --example latency_probe -- benchw COM27 [iters]            # 只测 uart_write 路径
+//! cargo run --locked --release --example latency_probe -- benchw COM27 [iters]            # 只测 uart_write 路径
 //! # 默认: COM27 115200 idle_ms=300 iters=5
 //! ```
 use std::{
@@ -85,12 +85,8 @@ fn stats(label: &str, samples: &[f64]) {
     let min = s[0];
     let max = s[s.len() - 1];
     let avg = s.iter().sum::<f64>() / s.len() as f64;
-    let mid = s[s.len() / 2];
-    let p95 = if s.len() >= 5 {
-        s[((s.len() as f64) * 0.95) as usize - 1]
-    } else {
-        max
-    };
+    let mid = (s[(s.len() - 1) / 2] + s[s.len() / 2]) / 2.0;
+    let p95 = s[(s.len() * 95).div_ceil(100) - 1];
     println!(
         "{label}: n={} min={:.1}ms median={:.1}ms avg={:.1}ms p95={:.1}ms max={:.1}ms",
         s.len(),
@@ -112,7 +108,11 @@ fn short_text(v: &Value, max: usize) -> String {
     if t.len() <= max {
         t
     } else {
-        format!("{}...({}B)", &t[..max], t.len())
+        let mut end = max;
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...({}B)", &t[..end], t.len())
     }
 }
 
@@ -133,7 +133,7 @@ async fn exchange_once(
             "mode": "text",
             "idle_ms": idle_ms,
             "timeout_ms": timeout_ms,
-            "read_mode": "text",
+            "read_mode": "text-escaped",
         }),
     )
     .await
@@ -142,8 +142,93 @@ async fn exchange_once(
     if r.is_error.unwrap_or(false) {
         return Err(format!("工具返回错误: {r:?}"));
     }
-    let v = r.structured_content.clone().unwrap_or(json!({}));
+    let v = r.structured_content.ok_or("工具缺少结构化结果")?;
     Ok((elapsed, v))
+}
+
+// 由 shell 拼出本轮独有的完整标记，避免命令回显或上一轮的响应被计入。
+fn tagged_command(command: &str, sequence: usize) -> (String, String) {
+    let marker = format!("S{sequence}X");
+    let echo = format!("echo S'{sequence}'X\r");
+    let data = if command == "echo" {
+        echo
+    } else {
+        format!("{command} && {echo}")
+    };
+    (data, marker)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Sample {
+    Success,
+    Timeout,
+    EchoOnly,
+    Overflow,
+    MissingResponse,
+}
+
+fn classify_sample(response: &Value, command: &str, marker: &str) -> Sample {
+    if response["reason"] == "timeout" {
+        return Sample::Timeout;
+    }
+    if response["overflow_delta"] != 0 {
+        return Sample::Overflow;
+    }
+    let data = response["data"].as_str().unwrap_or_default();
+    if response["new_data_observed"] == true && data.contains(marker) {
+        Sample::Success
+    } else if data.contains(command.trim_end_matches('\r')) {
+        Sample::EchoOnly
+    } else {
+        Sample::MissingResponse
+    }
+}
+
+async fn measure_exchanges(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
+    port: &str,
+    command: &str,
+    idle_ms: u64,
+    iters: usize,
+    sequence: &mut usize,
+) -> Vec<f64> {
+    let mut samples = Vec::new();
+    let mut timeouts = 0;
+    let mut echoes = 0;
+    println!("\n--- uart_exchange {command} (idle={idle_ms}ms) ---");
+    for i in 0..iters {
+        *sequence += 1;
+        let (data, marker) = tagged_command(command, *sequence);
+        match exchange_once(client, port, &data, idle_ms, 5000).await {
+            Ok((elapsed, response)) => {
+                let status = classify_sample(&response, &data, &marker);
+                match status {
+                    Sample::Success => samples.push(elapsed),
+                    Sample::Timeout => timeouts += 1,
+                    Sample::EchoOnly => echoes += 1,
+                    _ => {}
+                }
+                println!(
+                    "  [{i:>2}] {status:?} {elapsed:8.1}ms bytes={} reason={} overflow={} data={}",
+                    response["bytes"],
+                    response["reason"],
+                    response["overflow_delta"],
+                    short_text(&response, 80),
+                );
+            }
+            Err(e) => println!("  [{i:>2}] ERROR {e}"),
+        }
+    }
+    stats(
+        &format!("uart_exchange {command} (idle={idle_ms}ms)"),
+        &samples,
+    );
+    println!(
+        "有效 {}，超时 {timeouts}，仅回显 {echoes}，其他失败 {}",
+        samples.len(),
+        iters - samples.len() - timeouts - echoes
+    );
+    samples
 }
 
 #[tokio::main]
@@ -222,80 +307,36 @@ async fn main() {
 
     // 3. 状态查询（无串口等待，近似 MCP 协议净开销）
     let mut avail = Vec::new();
-    for _ in 0..iters {
+    for i in 0..iters {
         let t0 = Instant::now();
-        let r = call(&client, "uart_available", json!({"port": port}))
-            .await
-            .expect("uart_available 失败");
-        avail.push(t0.elapsed().as_secs_f64() * 1000.0);
-        if let Some(v) = &r.structured_content {
-            println!("  uart_available: {v}");
-            break;
+        match call(&client, "uart_available", json!({"port": port})).await {
+            Ok(r) if !r.is_error.unwrap_or(false) => {
+                avail.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if avail.len() == 1 {
+                    println!(
+                        "  uart_available: {}",
+                        r.structured_content.unwrap_or_default()
+                    );
+                }
+            }
+            other => eprintln!("  [{i:>2}] uart_available 失败 {other:?}"),
         }
     }
     stats("uart_available (协议净开销)", &avail);
 
-    // 4. 功能测试：通过串口向 Linux 开发板发命令并测量往返延迟
-    //    注意：命令必须带 \r（回车）才能让 shell 执行；否则只回显不执行。
-    let commands = [
-        ("echo ser2mcp_latency_ok\r", "ser2mcp_latency_ok"),
-        ("uname -a\r", "Linux"),
-        ("ls /\r", "/"),
-        ("cat /proc/cpuinfo | head -3\r", "processor"),
-    ];
-    for (cmd, marker) in commands {
-        let mut samples = Vec::new();
-        println!("\n--- uart_exchange: `{cmd}` (idle_ms={idle_ms}) ---");
-        for _ in 0..iters {
-            match exchange_once(&client, &port, cmd, idle_ms, 5000).await {
-                Ok((elapsed, v)) => {
-                    samples.push(elapsed);
-                    let data = v.get("data").and_then(|d| d.as_str()).unwrap_or_default();
-                    let ok = data.contains(marker);
-                    println!(
-                        "  {} {:.1}ms bytes={} reason={} overflow={} data={}",
-                        if ok { "PASS" } else { "FAIL" },
-                        elapsed,
-                        v.get("bytes").unwrap_or(&json!(0)),
-                        v.get("reason").unwrap_or(&json!("?")),
-                        v.get("overflow_delta").unwrap_or(&json!(0)),
-                        short_text(&v, 80),
-                    );
-                }
-                Err(e) => println!("  ERROR: {e}"),
-            }
-        }
-        stats(&format!("uart_exchange `{cmd}` 汇总"), &samples);
-    }
-
-    // 5. 激进 idle 参数对比：短命令 + 长输出命令
-    for (label, cmd, marker, idle) in [
-        ("短命令 echo ok @ idle=50ms", "echo ok\r", "ok", 50),
-        ("长输出 uname -a @ idle=50ms", "uname -a\r", "Linux", 50),
-        ("短命令 echo ok @ idle=30ms", "echo ok\r", "ok", 30),
-        ("长输出 uname -a @ idle=30ms", "uname -a\r", "Linux", 30),
+    // 4–5. Linux shell 往返延迟，含短 idle 的对照组。
+    let mut sequence = 0;
+    for (command, idle) in [
+        ("echo", idle_ms),
+        ("uname -a", idle_ms),
+        ("ls /", idle_ms),
+        ("cat /proc/cpuinfo | head -3", idle_ms),
+        ("echo", 50),
+        ("uname -a", 50),
+        ("echo", 30),
+        ("uname -a", 30),
     ] {
-        let mut samples = Vec::new();
-        println!("\n--- 对比: {label} ---");
-        for _ in 0..iters {
-            match exchange_once(&client, &port, cmd, idle, 5000).await {
-                Ok((elapsed, v)) => {
-                    samples.push(elapsed);
-                    let data = v.get("data").and_then(|d| d.as_str()).unwrap_or_default();
-                    let ok = data.contains(marker);
-                    println!(
-                        "  {} {:.1}ms bytes={} reason={} data={}",
-                        if ok { "PASS" } else { "FAIL" },
-                        elapsed,
-                        v.get("bytes").unwrap_or(&json!(0)),
-                        v.get("reason").unwrap_or(&json!("?")),
-                        short_text(&v, 70),
-                    );
-                }
-                Err(e) => println!("  ERROR: {e}"),
-            }
-        }
-        stats(&format!("{label} 汇总"), &samples);
+        measure_exchanges(&client, &port, command, idle, iters, &mut sequence).await;
     }
 
     // 6. 只写（fire-and-forget）与无数据读取的延迟
@@ -372,38 +413,11 @@ async fn bench_mode(args: &[String]) {
         return;
     }
 
-    let cmd = "echo ok\r";
-    let mut samples = Vec::new();
-    let mut fails = 0usize;
-    for i in 0..iters {
-        match exchange_once(&client, &port, cmd, idle_ms, 5000).await {
-            Ok((elapsed, v)) => {
-                let data = v.get("data").and_then(|d| d.as_str()).unwrap_or_default();
-                if data.contains("ok") {
-                    samples.push(elapsed);
-                    println!(
-                        "  [{i:>2}] {elapsed:8.1}ms  bytes={} {}",
-                        v.get("bytes").unwrap_or(&json!(0)),
-                        if elapsed > 1000.0 { "<-- >1s" } else { "" }
-                    );
-                } else {
-                    fails += 1;
-                    println!(
-                        "  [{i:>2}] {elapsed:8.1}ms  FAIL data={}",
-                        short_text(&v, 60)
-                    );
-                }
-            }
-            Err(e) => {
-                fails += 1;
-                println!("  [{i:>2}] ERROR {e}");
-            }
-        }
-    }
-    stats(&format!("bench `{cmd}` (idle={idle_ms}ms)"), &samples);
+    let mut sequence = 0;
+    let samples = measure_exchanges(&client, &port, "echo", idle_ms, iters, &mut sequence).await;
     let spikes = samples.iter().filter(|t| **t > 1000.0).count();
     println!(
-        ">1s 尖峰: {spikes}/{} ({:.1}%), 失败: {fails}",
+        ">1s 尖峰: {spikes}/{} ({:.1}%)",
         samples.len(),
         spikes as f64 / samples.len().max(1) as f64 * 100.0
     );
@@ -438,29 +452,92 @@ async fn bench_write_mode(args: &[String]) {
     }
 
     let mut samples = Vec::new();
+    let command = "echo ok\r";
     for i in 0..iters {
         let t0 = Instant::now();
-        let r = call(
+        let result = call(
             &client,
             "uart_write",
-            json!({"port": port, "data": "echo ok\r", "mode": "text"}),
+            json!({"port": port, "data": command, "mode": "text"}),
         )
-        .await
-        .expect("uart_write 失败");
+        .await;
         let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-        samples.push(elapsed);
-        let written = r
-            .structured_content
-            .as_ref()
-            .and_then(|v| v.get("written"))
-            .cloned()
-            .unwrap_or(json!(0));
-        println!("  [{i:>2}] {elapsed:8.1}ms  written={written}");
+        match result {
+            Ok(r)
+                if !r.is_error.unwrap_or(false)
+                    && r.structured_content
+                        .as_ref()
+                        .is_some_and(|v| v["written"] == command.len()) =>
+            {
+                samples.push(elapsed);
+                println!("  [{i:>2}] {elapsed:8.1}ms  written={}", command.len());
+            }
+            other => eprintln!("  [{i:>2}] 写入失败或字节数不符 {other:?}"),
+        }
     }
+    println!("写入失败 {} 次", iters - samples.len());
     stats("uart_write 汇总（MCP+写入净开销）", &samples);
 
     let _ = call(&client, "uart_close", json!({"port": port}))
         .await
         .expect("uart_close 失败");
     client.cancel().await.expect("关闭客户端失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_respects_utf8_boundaries() {
+        let data = json!({"data": "A中🙂"});
+        assert_eq!(short_text(&data, 2), "A...(8B)");
+        assert_eq!(short_text(&data, 7), "A中...(8B)");
+        assert_eq!(short_text(&data, 8), "A中🙂");
+    }
+
+    #[test]
+    fn only_current_output_counts_as_a_response() {
+        for command in ["echo", "ls /"] {
+            let (sent, marker) = tagged_command(command, 12);
+            let (_, old_marker) = tagged_command(command, 1);
+            assert!(!sent.contains(&marker));
+            let mut response = json!({
+                "reason": "idle", "overflow_delta": 0, "new_data_observed": true,
+                "data": sent.trim_end(),
+            });
+            assert_eq!(classify_sample(&response, &sent, &marker), Sample::EchoOnly);
+            response["data"] = json!(old_marker);
+            assert_eq!(
+                classify_sample(&response, &sent, &marker),
+                Sample::MissingResponse
+            );
+            response["data"] = json!(marker);
+            assert_eq!(classify_sample(&response, &sent, &marker), Sample::Success);
+        }
+    }
+
+    #[test]
+    fn excludes_unreliable_timing_samples() {
+        let (command, marker) = tagged_command("echo", 1);
+        let mut response = json!({
+            "data": marker, "new_data_observed": true, "reason": "timeout", "overflow_delta": 0
+        });
+        assert_eq!(
+            classify_sample(&response, &command, &marker),
+            Sample::Timeout
+        );
+        response["reason"] = json!("idle");
+        response["overflow_delta"] = json!(4);
+        assert_eq!(
+            classify_sample(&response, &command, &marker),
+            Sample::Overflow
+        );
+        response["overflow_delta"] = json!(0);
+        response["new_data_observed"] = json!(false);
+        assert_eq!(
+            classify_sample(&response, &command, &marker),
+            Sample::MissingResponse
+        );
+    }
 }

@@ -11,18 +11,18 @@
     {"tool": "uart_open",     "args": {"port": "COM27", "baudrate": 115200}},
     {"tool": "uart_exchange", "args": {"port": "COM27", "data": "ls /", "mode": "text",
                                        "newline": "crlf", "read_mode": "text-escaped"}},
-    {"tool": "uart_send_file","args": {"port": "COM27", "path": "C:/tmp/a.bin", "mode": "base64"}},
-    ...
+    {"tool": "uart_close",    "args": {"port": "COM27"}}
   ]
 
 每个动作的完整 JSON 响应打印一行（{tool, ok, result|error}）。
 进程在整个动作序列内保持（串口状态不丢失）。
+动作的 timeout 以秒计。等待超时后服务端操作仍可能执行，避免自动重发。
 """
 import json
 import subprocess
 import sys
 import threading
-import time
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 
 
 class McpCli:
@@ -38,60 +38,78 @@ class McpCli:
             errors="replace",
         )
         self.next_id = 1
-        self.pending = {}  # id -> threading.Event + result
+        self.pending = {}  # request id -> Future
+        self._lock = threading.Lock()
+        self._disconnected = False
 
     def _send(self, obj: dict) -> None:
         line = json.dumps(obj, ensure_ascii=False)
         self.proc.stdin.write(line + "\n")
         self.proc.stdin.flush()
 
+    def _receive(self, msg: dict) -> None:
+        # 服务端主动请求和客户端请求的 ID 可以相同。
+        if not isinstance(msg, dict) or "method" in msg or type(msg.get("id")) is not int:
+            return
+        with self._lock:
+            reply = self.pending.get(msg["id"])
+            if reply is not None and not reply.done():
+                reply.set_result(msg)
+
     def _reader(self):
-        for line in self.proc.stdout:
+        try:
+            for line in self.proc.stdout:
+                try:
+                    self._receive(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        finally:
+            with self._lock:
+                self._disconnected = True
+                for reply in self.pending.values():
+                    if not reply.done():
+                        reply.set_exception(ConnectionError("MCP 进程已断开"))
+
+    def _request(self, method: str, params: dict, timeout: float) -> dict:
+        # 写入 stdin 之前就登记请求，否则读线程可能先收到响应。
+        reply = Future()
+        with self._lock:
+            if self._disconnected:
+                raise ConnectionError("MCP 进程已断开")
+            rid = self.next_id
+            self.next_id += 1
+            self.pending[rid] = reply
+        try:
+            self._send({
+                "jsonrpc": "2.0", "id": rid, "method": method, "params": params,
+            })
             try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            rid = msg.get("id")
-            if rid is not None and rid in self.pending:
-                ev, result = self.pending[rid]
-                result["msg"] = msg
-                ev.set()
+                return reply.result(timeout=timeout)
+            except FutureTimeout:
+                label = params.get("name", method)
+                raise TimeoutError(f"{label} 调用超时（{timeout}s）") from None
+        finally:
+            with self._lock:
+                self.pending.pop(rid)
 
     def initialize(self) -> dict:
-        self._send({
-            "jsonrpc": "2.0", "id": self.next_id, "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "mcp-cli", "version": "0.1.0"},
-            },
-        })
-        rid = self.next_id
-        self.next_id += 1
-        ev = threading.Event()
-        result = {}
-        self.pending[rid] = (ev, result)
-        if not ev.wait(timeout=15):
-            raise TimeoutError("initialize 超时")
+        msg = self._request("initialize", {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp-cli", "version": "0.1.0"},
+        }, timeout=15)
+        if "error" in msg or not isinstance(msg.get("result"), dict):
+            raise RuntimeError(f"initialize 失败，{msg.get('error', msg)}")
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-        return result["msg"]
+        return msg
 
     def call(self, tool: str, args: dict, timeout: float = 120.0) -> dict:
-        self._send({
-            "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
-            "params": {"name": tool, "arguments": args},
-        })
-        rid = self.next_id
-        self.next_id += 1
-        ev = threading.Event()
-        result = {}
-        self.pending[rid] = (ev, result)
-        if not ev.wait(timeout=timeout):
-            raise TimeoutError(f"{tool} 调用超时（{timeout}s）")
-        msg = result["msg"]
+        msg = self._request("tools/call", {"name": tool, "arguments": args}, timeout)
         if "error" in msg:
             return {"ok": False, "error": msg["error"]}
-        res = msg.get("result", {})
+        res = msg.get("result")
+        if not isinstance(res, dict):
+            return {"ok": False, "error": "MCP 响应缺少有效的工具结果"}
         if res.get("isError"):
             return {"ok": False, "error": res.get("structuredContent", res.get("content"))}
         return {"ok": True, "result": res.get("structuredContent", res)}
@@ -99,12 +117,18 @@ class McpCli:
     def close(self):
         try:
             self.proc.stdin.close()
-        except Exception:
+        except OSError:
             pass
         try:
             self.proc.wait(timeout=5)
-        except Exception:
+        except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
+        self.proc.stdout.close()
+
+
+def report_failure(tool: str, error: Exception) -> None:
+    print(json.dumps({"tool": tool, "ok": False, "error": str(error)}, ensure_ascii=False))
 
 
 def main():
@@ -115,12 +139,20 @@ def main():
         sys.exit(2)
     binary, seq_json = sys.argv[1], sys.argv[2]
     actions = json.loads(seq_json)
-    cli = McpCli(binary)
-    threading.Thread(target=cli._reader, daemon=True).start()
     try:
-        init = cli.initialize()
+        cli = McpCli(binary)
+    except OSError as e:
+        report_failure("initialize", e)
+        sys.exit(1)
+    try:
+        threading.Thread(target=cli._reader, daemon=True).start()
+        try:
+            init = cli.initialize()
+        except (OSError, RuntimeError) as e:
+            report_failure("initialize", e)
+            sys.exit(1)
         print(json.dumps({"tool": "initialize", "ok": True,
-                          "server": init.get("result", {}).get("serverInfo", {})},
+                          "server": init["result"].get("serverInfo", {})},
                          ensure_ascii=False))
         for act in actions:
             tool = act["tool"]
@@ -130,6 +162,9 @@ def main():
                 out = cli.call(tool, args, timeout=timeout)
             except TimeoutError as e:
                 out = {"ok": False, "error": str(e)}
+            except OSError as e:
+                report_failure(tool, e)
+                sys.exit(1)
             print(json.dumps({"tool": tool, **out}, ensure_ascii=False))
     finally:
         cli.close()
