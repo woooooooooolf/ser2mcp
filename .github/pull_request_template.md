@@ -7,6 +7,7 @@
 ## 检查清单
 
 - [ ] `cargo fmt --all --check` 通过
-- [ ] `cargo clippy --all-targets --all-features -- -D warnings` 通过
-- [ ] `cargo test --all-features` 通过
+- [ ] `cargo clippy --locked --all-targets --all-features -- -D warnings` 通过
+- [ ] `cargo test --locked --all-features` 通过
+- [ ] `cargo test --locked --all-features --example latency_probe` 和 Python 辅助客户端单测通过
 - [ ] 需要时已更新 README / CHANGELOG

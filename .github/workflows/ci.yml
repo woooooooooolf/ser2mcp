@@ -18,17 +18,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Rust 工具链
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - name: 安装系统依赖 (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
+      - name: 最低 Rust 版本
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 check --locked --all-targets --all-features
       - name: 格式检查 (fmt)
         run: cargo fmt --all --check
       - name: 静态检查 (clippy)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: 单元与端到端测试
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
+      - name: 延迟探针测试
+        run: cargo test --locked --all-features --example latency_probe
+      - name: MCP 辅助客户端测试
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B -m unittest discover -s scripts -v
       - name: 文档构建
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
       - name: Release 构建
-        run: cargo build --release
+        run: cargo build --locked --release

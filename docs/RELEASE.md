@@ -43,7 +43,7 @@ Release workflow 当前生成以下六个自定义资产：
 
 工作流会在构建前核对 `RUNNER_ARCH`。架构与名称不一致时必须失败，不能发布错误标注的产物。
 
-每个压缩包包含平台二进制、README、许可证、`skills/` 和 Rust 文档。Release 包不包含 `reasonix-plugin.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
+每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。Release 包不包含 `reasonix-plugin.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
 
 ## 3. 发布前置检查
 
@@ -98,14 +98,18 @@ Release workflow 当前生成以下六个自定义资产：
 
 ### 4.2 本地发布门禁
 
-在仓库根目录依次执行：
+CI 在三个平台上检查 stable Rust、延迟探针和 Python 辅助客户端。Ubuntu 额外运行 `cargo +1.88.0 check --locked --all-targets --all-features` 验证最低 Rust 版本。CI 与 Release 的构建均使用已提交的 `Cargo.lock`。
+
+在仓库根目录依次执行。Linux 和 macOS 使用 `python3` 运行 Python 测试。
 
 ```powershell
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cargo doc --no-deps
-cargo build --release
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --all-features --example latency_probe
+python -B -m unittest discover -s scripts -v
+cargo doc --locked --no-deps
+cargo build --locked --release
 .\target\release\ser2mcp.exe --version
 git diff --check
 ```
@@ -122,7 +126,7 @@ Linux/macOS 使用：
 
 ```powershell
 $env:SER2MCP_LOOPBACK_PORT = "COM10"
-cargo test --test loopback -- --ignored --nocapture
+cargo test --locked --test loopback -- --ignored --nocapture
 ```
 
 端口名按实际环境调整。测试前确认端口未被其它进程占用，测试后确认串口已关闭、临时文件已清理。涉及真实终端交互时，再按变更范围补充设备端登录和命令测试。
@@ -178,6 +182,7 @@ Release 验收条件：
 - 发布说明完整来自 `CHANGELOG.md` 的目标版本段
 - 三个平台压缩包和三个 `.sha256` 共六个自定义资产齐全
 - Windows/Linux/macOS 资产名称与第 2 节完全一致
+- 解压后可从中英文 README 打开 DSH 接入指南、安全说明、两份 SKILL 及许可证
 
 可使用：
 

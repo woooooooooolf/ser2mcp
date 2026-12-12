@@ -54,10 +54,10 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - name: 构建 release 二进制
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: 生成 Rust 文档
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
 
       - name: 组装发布包
         shell: bash
@@ -70,7 +70,10 @@ jobs:
           else
             cp target/release/ser2mcp "$PKG/"
           fi
-          cp README.md README.en.md LICENSE-MIT LICENSE-APACHE "$PKG/"
+          cp README.md README.en.md SECURITY.md LICENSE-MIT LICENSE-APACHE "$PKG/"
+          cp docs/DSH_INTEGRATION.md "$PKG/docs/"
+          mkdir -p "$PKG/scripts"
+          cp scripts/linux-serial-permissions.sh "$PKG/scripts/"
           cp -r skills "$PKG/"
           cp -r target/doc/* "$PKG/docs/"
           # rustdoc 不再生成根 index.html，补一个重定向页作为文档入口
