@@ -27,7 +27,7 @@ cd ser2mcp
 # Debian/Ubuntu build dependency; skip on Windows/macOS
 sudo apt-get install -y libudev-dev
 
-cargo build --release
+cargo build --locked --release
 target/release/ser2mcp --list-ports
 ```
 
@@ -75,7 +75,7 @@ Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify wit
 | `uart_list_ports` | List port names, types, and USB descriptions |
 | `uart_open` / `uart_configure` / `uart_close` | Open, reconfigure, and close a port |
 | `uart_write` | Send data without waiting for a reply |
-| `uart_read` | Pull ingress data until idle, byte limit, or total timeout |
+| `uart_read` | Read all buffered bytes when idle, at a byte threshold, or on timeout |
 | `uart_exchange` | Write a short command and perform idle-based reading in one I/O critical section |
 | `uart_expect` | Optionally send data, then wait for an output pattern |
 | `uart_expect_send` | Send a reply immediately after a pattern matches |
@@ -96,22 +96,26 @@ Reasonix and ZCode install both SKILLs with the plugin. Claude Code, Codex, and 
 
 Important semantic boundaries:
 
+- `max_bytes` is a trigger for `uart_read` and `uart_exchange`. Both drain all unread bytes at that instant, so `bytes` can exceed the threshold. Check `pending` and the device protocol before reading again.
+- `read_timeout_ms` configures low-level serial timeouts. Its effects depend on the platform and driver. Use `timeout_ms` on read or expect tools to control how long to wait for a reply.
 - `reason="idle"` only means that the byte stream became quiet; it does not mean that a command completed. Use `uart_expect` when a prompt or end marker is available.
-- `uart_exchange` returns pre-existing buffered data, but idle or byte-limit completion is not allowed until at least one new ingress batch is observed after the current write.
+- `uart_exchange` returns pre-existing buffered data, but idle or byte-threshold completion is not allowed until at least one new ingress batch is observed after the current write.
 - `new_data_observed` from `uart_read` / `uart_exchange` reports whether new ingress was observed after the call began; `pending` reports unread buffered data in the return-time snapshot. `pending=false` does not prove that the device will not produce later output or that the command completed.
 - Only `reason="timeout"` may accompany `bytes=0` from `uart_read` / `uart_exchange`; a concurrent buffer clear no longer produces an empty idle/max_bytes result.
 - `matched=true` only proves that the pattern matched within the selected scope under raw-byte or ANSI-ignoring semantics; it does not prove transaction success. Use prompts/output markers for terminals, status codes or transaction IDs for AT/no-echo MCUs, and frame fields plus validation for binary protocols.
-- `uart_expect.match_scope="buffer"` (the default) includes historical unread data. Use `"new"` to wait only for bytes received after the call starts. On terminals with input echo, disable echo or use an output marker whose complete pattern does not occur contiguously in the command text.
+- `uart_expect.match_scope="buffer"` (the default) includes historical unread data. With `"new"`, the server records a byte position after acquiring the I/O lock and before the optional write. Only later bytes can start a match. On terminals with input echo, disable echo or use an output marker whose complete pattern does not occur contiguously in the command text.
 - Patterns match raw bytes by default. On colorized terminals, explicitly set `ignore_ansi=true` to skip common CSI, OSC, and related ANSI control sequences while matching. This option does not modify the raw buffer or returned data; do not enable it for binary protocols.
+- Both expect tools check the buffer immediately, even when `timeout_ms=0`. The server uses observation time for subsequent checks. A match first observed after the deadline will not trigger a reply. If writing a reply fails after a match, check the reported consumption, write progress, and device state before retrying.
 - `uart_expect_send.newline` applies to `reply`. For a terminal reply, use `reply_mode="text"` with `newline="crlf"` instead of embedding the line ending in the reply text.
 - By default, `uart_expect` consumes only through the end of the pattern. Follow it with `uart_read` when `pending=true` (equivalent to `buffered_bytes > 0`). `pending=false` is still only an instantaneous snapshot; continue waiting according to the device protocol when later output is required.
 - Tools with arguments reject unknown fields instead of silently ignoring them. `buffer_size` can only be set by `uart_open`; close and reopen the port to change it.
 - Multiple COM entries with the same USB serial may be separate UART instances exposed by one chip. Do not merge them by serial alone; confirm each port name and function.
-- Once `uart_close` starts, newly queued ordinary I/O and configuration calls are rejected. `uart_write` never implicitly reopens a port after close; call `uart_open` explicitly before continuing.
+- Once `uart_close` starts, newly queued ordinary I/O and configuration calls are rejected. Operations queued for a prior session cannot carry over to a reopened port. `uart_write` never implicitly reopens a port after close; call `uart_open` explicitly before continuing.
 - `overflow_delta > 0` means that ring-buffer data was overwritten, so the current read has a gap.
 - The overflow fields from `uart_send_file` are return-time snapshots. Check the latest `overflow_total` with `uart_available` or `uart_read` afterward; zero is not final proof that no overflow occurred.
-- `uart_send_file` blocks until it finishes by default. For long transfers or hosts with unknown concurrency support, explicitly set `max_duration_ms` from the estimate and host call timeout; expiry returns `reason="duration_limit"`.
-- Before sending a file, have the peer emit a distinct readiness marker after applying its tty mode and immediately before entering the receiver; wait for it with `uart_expect`. Do not stream immediately after the receiver command's `uart_write` returns.
+- `uart_send_file` blocks until it finishes by default. For long transfers or hosts with unknown concurrency support, explicitly set `max_duration_ms` from the estimate and host call timeout; the next checkpoint after expiry returns `reason="duration_limit"`.
+- Before sending a file, have the peer emit a distinct readiness marker after opening the destination and applying its tty mode, immediately before entering the receiver; wait for it with `uart_expect`. Do not stream immediately after the receiver command's `uart_write` returns.
+- For file transfers, `sent_bytes` counts bytes accepted by the driver. `chunks` counts fully written chunks with a successful flush. On error, check progress with `uart_available` and reconcile with the peer before retrying.
 - `uart_send_file` returning `reason="completed"` only means that the server finished writing. Confirm end-to-end integrity with peer byte counts and a hash of the decoded content.
 - For large output or file reconciliation, have the peer return only `wc -c` plus `sha256sum` (or `md5sum` when unavailable); do not pull the complete content into the agent context.
 
@@ -119,19 +123,23 @@ Important semantic boundaries:
 
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cargo doc --no-deps
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+cargo test --locked --all-features --example latency_probe
+python3 -B -m unittest discover -s scripts -v
+cargo doc --locked --no-deps
 ```
+
+The Python tests use only the standard library. On Windows, substitute `python` for `python3` if needed.
 
 Real-hardware TX-RX loopback test:
 
 ```bash
-cargo run --release --example loopback -- --list
-cargo run --release --example loopback -- COM3 115200
+cargo run --locked --release --example loopback -- --list
+cargo run --locked --release --example loopback -- COM3 115200
 ```
 
-If Linux reports permission denied for `/dev/ttyUSB0`, run `scripts/linux-serial-permissions.sh` as root, then log out and back in. If Windows cannot enumerate a port, check the USB-to-serial driver, such as CH340 or CP210x.
+If Linux reports permission denied for `/dev/ttyUSB0`, run `sudo sh scripts/linux-serial-permissions.sh` from the account that needs serial access, then log out and back in. If Windows cannot enumerate a port, check the USB-to-serial driver, such as CH340 or CP210x.
 
 ## Security
 
