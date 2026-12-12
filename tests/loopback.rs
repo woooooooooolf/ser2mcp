@@ -20,53 +20,16 @@
 //! - `uart_close` 并发中断传输并关闭端口
 //! - 原始 JSON-RPC `notifications/cancelled` 通知中止传输（客户端取消路径）
 
-use std::path::PathBuf;
+mod common;
+use common::{TempFile, call, connect};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rmcp::{
-    ClientHandler, RmcpError, ServiceExt,
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult},
-    transport::TokioChildProcess,
-};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use ser2mcp::hex;
-
-#[derive(Clone, Default)]
-struct TestClient;
-
-impl ClientHandler for TestClient {}
-
-async fn connect() -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, TestClient>> {
-    let bin = env!("CARGO_BIN_EXE_ser2mcp");
-    let client = TestClient
-        .serve(
-            TokioChildProcess::new(Command::new(bin))
-                .map_err(RmcpError::transport_creation::<TokioChildProcess>)?,
-        )
-        .await?;
-    Ok(client)
-}
-
-async fn call(
-    client: &rmcp::Peer<rmcp::RoleClient>,
-    name: &str,
-    args: Value,
-) -> Result<CallToolResult, rmcp::service::ServiceError> {
-    match client
-        .call_tool_once(
-            CallToolRequestParams::new(name.to_string())
-                .with_arguments(args.as_object().expect("args 必须是对象").clone()),
-        )
-        .await?
-    {
-        CallToolResponse::Complete(r) => Ok(r),
-        other => panic!("意外响应类型: {other:?}"),
-    }
-}
 
 fn loopback_port() -> String {
     std::env::var("SER2MCP_LOOPBACK_PORT")
@@ -78,30 +41,6 @@ fn random_file(size: usize) -> Vec<u8> {
     (0..size)
         .map(|i| ((i.wrapping_mul(31) + 7) % 251) as u8)
         .collect()
-}
-
-struct TempFile {
-    path: PathBuf,
-}
-
-impl TempFile {
-    fn new(name: &str, content: &[u8]) -> Self {
-        // 进程内唯一计数器避免并行测试临时文件命名冲突（as_nanos 可能碰撞）。
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ser2mcp-loopback-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::write(&path, content).expect("写临时文件失败");
-        Self { path }
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// 拉取回环缓冲中的全部数据（发送内容应原样返回）。
@@ -177,11 +116,28 @@ async fn loopback_send_file_all() {
     let data = random_file(64 * 1024);
     let tmp = TempFile::new("all", &data);
 
-    // ============ 场景 1：expect_send 的 reply newline ============
-    open_port(&client, &port).await;
+    reply_newline(&client, &port).await;
+    match_scope(&client, &port).await;
+    ansi_and_utf8(&client, &port).await;
+    exchange_history(&client, &port).await;
+    concurrent_clear(&client, &port).await;
+    send_raw(&client, &port, &tmp, &data).await;
+    send_base64(&client, &port, &tmp, &data).await;
+    overflow_accounting(&client, &port, &tmp, &data).await;
+    cancel_transfer(&client, &port, &tmp, &data).await;
+    limited_duration(&client, &port, &tmp, &data).await;
+    close_during_transfer(&client, &port, &tmp, &data).await;
+    // 原始 JSON-RPC 取消通知（notifications/cancelled）。
+    raw_cancelled_notification_test(&port, &tmp.path).await;
+
+    client.cancel().await.expect("关闭客户端失败");
+}
+
+async fn reply_newline(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
+    open_port(client, port).await;
     let marker = "EXPECT-SEND-PATTERN";
     let r = call(
-        &client,
+        client,
         "uart_write",
         json!({"port": port, "data": marker, "mode": "text"}),
     )
@@ -189,7 +145,7 @@ async fn loopback_send_file_all() {
     .expect("uart_write 调用失败");
     assert!(!r.is_error.unwrap_or(false), "uart_write 报错: {r:?}");
     let r = call(
-        &client,
+        client,
         "uart_expect_send",
         json!({
             "port": port,
@@ -208,27 +164,28 @@ async fn loopback_send_file_all() {
     assert_eq!(v["matched"], json!(true), "应命中回环 marker: {v:?}");
     assert_eq!(v["written"], json!(3), "reply 应追加 CRLF: {v:?}");
     assert_eq!(v["newline"], json!("crlf"));
-    let reply_hex = read_all_hex(&client, &port).await;
+    let reply_hex = read_all_hex(client, port).await;
     assert_eq!(
         hex::decode(&reply_hex).expect("hex 解码失败"),
         b"R\r\n",
         "expect_send reply 回环字节不一致"
     );
+}
 
-    // ============ 场景 1b：match_scope=new 忽略历史命中，但保留 FIFO 数据语义 ============
+async fn match_scope(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     let scope_marker = "SCOPE-NEW-MARK";
     let r = call(
-        &client,
+        client,
         "uart_write",
         json!({"port": port, "data": scope_marker, "mode": "text"}),
     )
     .await
     .expect("预置 match_scope 历史缓冲失败");
     assert!(!r.is_error.unwrap_or(false));
-    wait_for_buffered(&client, &port, scope_marker.len() as u64).await;
+    wait_for_buffered(client, port, scope_marker.len() as u64).await;
 
     let r = call(
-        &client,
+        client,
         "uart_expect_send",
         json!({
             "port": port,
@@ -257,7 +214,7 @@ async fn loopback_send_file_all() {
     );
 
     let r = call(
-        &client,
+        client,
         "uart_expect",
         json!({
             "port": port,
@@ -280,11 +237,12 @@ async fn loopback_send_file_all() {
         json!(format!("{scope_marker}{scope_marker}")),
         "consume=true 仍应按 FIFO 返回历史前缀和新命中: {v:?}"
     );
+}
 
-    // ============ 场景 1c：可选忽略 ANSI 序列匹配，原始数据保持不变 ============
+async fn ansi_and_utf8(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     let ansi_payload = b"\x1b[31mAB\x1b[0m\x1b[32mCD\x1b[0m|ANSI-TAIL";
     let r = call(
-        &client,
+        client,
         "uart_expect",
         json!({
             "port": port,
@@ -304,7 +262,7 @@ async fn loopback_send_file_all() {
     assert_eq!(v["pending"], json!(true));
 
     let r = call(
-        &client,
+        client,
         "uart_expect",
         json!({
             "port": port,
@@ -325,23 +283,39 @@ async fn loopback_send_file_all() {
         b"\x1b[31mAB\x1b[0m\x1b[32mCD",
         "忽略 ANSI 只影响匹配，返回应保留原始字节"
     );
-    let _ = read_all_hex(&client, &port).await;
+    let _ = read_all_hex(client, port).await;
 
-    // ============ 场景 2：exchange 不被历史静默缓冲提前收尾 ============
+    let text = "\x1b[32m启动完成\x1b[0m READY";
+    let v = call(
+        client,
+        "uart_expect",
+        json!({"port":port,"mode":"text","data":text,
+        "pattern":"完成 READY","pattern_mode":"text","match_scope":"new",
+        "ignore_ansi":true,"read_mode":"text-escaped","timeout_ms":2000}),
+    )
+    .await
+    .unwrap()
+    .structured_content
+    .unwrap();
+    assert_eq!(v["matched"], json!(true), "{v:?}");
+    assert_eq!(v["data"], json!(hex::encode_escaped(text.as_bytes())));
+}
+
+async fn exchange_history(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     let old = b"OLD-BUFFER|";
     let new = b"NEW-RESPONSE";
     let r = call(
-        &client,
+        client,
         "uart_write",
         json!({"port": port, "data": String::from_utf8_lossy(old), "mode": "text"}),
     )
     .await
     .expect("预置历史缓冲失败");
     assert!(!r.is_error.unwrap_or(false), "uart_write 报错: {r:?}");
-    wait_for_buffered(&client, &port, old.len() as u64).await;
+    wait_for_buffered(client, port, old.len() as u64).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
     let r = call(
-        &client,
+        client,
         "uart_exchange",
         json!({
             "port": port,
@@ -360,14 +334,15 @@ async fn loopback_send_file_all() {
     assert_eq!([old.as_slice(), new.as_slice()].concat(), exchange_data);
     assert_eq!(v["overflow_delta"], json!(0));
     assert_eq!(v["new_data_observed"], json!(true));
+}
 
-    // ============ 场景 2b：并发 clear 不得制造 bytes=0 的 idle/max_bytes ============
+async fn concurrent_clear(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     for round in 0..8 {
-        let _ = call(&client, "uart_clear", json!({"port": port}))
+        let _ = call(client, "uart_clear", json!({"port": port}))
             .await
             .expect("竞态测试前 uart_clear 失败");
         let race_client = client.clone();
-        let race_port = port.clone();
+        let race_port = port.to_owned();
         let marker = format!("CLEAR-RACE-{round:02}-{}", "X".repeat(128));
         let exchange_task = tokio::spawn(async move {
             call(
@@ -386,7 +361,7 @@ async fn loopback_send_file_all() {
         });
         // clear 不持有全局 I/O 锁，反复清理可覆盖“状态判定 → 实际消费”的竞态窗口。
         for _ in 0..20 {
-            let _ = call(&client, "uart_clear", json!({"port": port}))
+            let _ = call(client, "uart_clear", json!({"port": port}))
                 .await
                 .expect("并发 uart_clear 失败");
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -403,10 +378,11 @@ async fn loopback_send_file_all() {
             "空结果只能以 timeout 返回: round={round}, result={v:?}"
         );
     }
+}
 
-    // ============ 场景 3：text 模式往返 ============
+async fn send_raw(client: &rmcp::Peer<rmcp::RoleClient>, port: &str, tmp: &TempFile, data: &[u8]) {
     let r = call(
-        &client,
+        client,
         "uart_send_file",
         json!({"port": port, "path": tmp.path, "mode": "text", "chunk_size": 1024}),
     )
@@ -424,17 +400,23 @@ async fn loopback_send_file_all() {
         "正常回环不应有设备错误: {v:?}"
     );
 
-    let hex_back = read_all_hex(&client, &port).await;
+    let hex_back = read_all_hex(client, port).await;
     let back = hex::decode(&hex_back).expect("hex 解码失败");
     assert_eq!(back.len(), data.len(), "读回长度不一致");
     assert_eq!(back, data, "text 模式回环内容不一致");
+}
 
-    // ============ 场景 4：base64 模式往返 ============
-    let _ = call(&client, "uart_clear", json!({"port": port}))
+async fn send_base64(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    port: &str,
+    tmp: &TempFile,
+    data: &[u8],
+) {
+    let _ = call(client, "uart_clear", json!({"port": port}))
         .await
         .expect("uart_clear 调用失败");
     let r = call(
-        &client,
+        client,
         "uart_send_file",
         json!({"port": port, "path": tmp.path, "mode": "base64", "chunk_size": 57}),
     )
@@ -445,7 +427,7 @@ async fn loopback_send_file_all() {
     let sent = v["sent_bytes"].as_u64().unwrap();
     assert!(sent > data.len() as u64, "base64 应膨胀: {sent}");
 
-    let hex_back = read_all_hex(&client, &port).await;
+    let hex_back = read_all_hex(client, port).await;
     let b64_text = String::from_utf8(hex::decode(&hex_back).expect("hex 解码失败"))
         .expect("base64 应可读为文本");
     for line in b64_text.lines() {
@@ -455,14 +437,20 @@ async fn loopback_send_file_all() {
     let stripped: Vec<u8> = b64_text.bytes().filter(|&b| b != b'\n').collect();
     let decoded = STANDARD.decode(stripped).expect("base64 解码失败");
     assert_eq!(decoded, data, "base64 模式回环解码后不一致");
+}
 
-    // ============ 场景 5：小缓冲发送直接报告溢出 ============
-    let _ = call(&client, "uart_close", json!({"port": port}))
+async fn overflow_accounting(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    port: &str,
+    tmp: &TempFile,
+    data: &[u8],
+) {
+    let _ = call(client, "uart_close", json!({"port": port}))
         .await
         .expect("uart_close 调用失败");
-    open_port_with_buffer(&client, &port, 1024).await;
+    open_port_with_buffer(client, port, 1024).await;
     let r = call(
-        &client,
+        client,
         "uart_send_file",
         json!({"port": port, "path": tmp.path, "mode": "text", "chunk_size": 1024}),
     )
@@ -474,8 +462,28 @@ async fn loopback_send_file_all() {
         send_overflow > 0,
         "1KiB 缓冲回环 64KiB 应在 send_file 返回中报告覆盖: {v:?}"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let r = call(&client, "uart_available", json!({"port": port}))
+    // 等待最后一批回环数据抵达。精确核对覆盖量，不能只检查是否单调。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let current = call(client, "uart_available", json!({"port":port}))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let total = current["overflow_total"].as_u64().unwrap()
+            + current["buffered_bytes"].as_u64().unwrap();
+        if total >= data.len() as u64 {
+            assert_eq!(total, data.len() as u64);
+            assert_eq!(current["buffered_bytes"], json!(1024));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "未收齐上行缓冲，当前为 {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("uart_available 调用失败");
     let available = r.structured_content.expect("应有结构化返回");
@@ -483,17 +491,23 @@ async fn loopback_send_file_all() {
         available["overflow_total"].as_u64().unwrap() >= v["overflow_total"].as_u64().unwrap(),
         "返回后尾部上行数据只能让累计溢出增长: send={v:?}, available={available:?}"
     );
-    let _ = call(&client, "uart_close", json!({"port": port}))
+    let _ = call(client, "uart_close", json!({"port": port}))
         .await
         .expect("uart_close 调用失败");
-    open_port(&client, &port).await;
+    open_port(client, port).await;
+}
 
-    // ============ 场景 6：uart_send_cancel 并发中止 ============
-    let _ = call(&client, "uart_clear", json!({"port": port}))
+async fn cancel_transfer(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    port: &str,
+    tmp: &TempFile,
+    data: &[u8],
+) {
+    let _ = call(client, "uart_clear", json!({"port": port}))
         .await
         .expect("uart_clear 调用失败");
     let client2 = client.clone();
-    let port2 = port.clone();
+    let port2 = port.to_owned();
     let path2 = tmp.path.clone();
     let send_task = tokio::spawn(async move {
         call(
@@ -504,7 +518,7 @@ async fn loopback_send_file_all() {
         .await
     });
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let r = call(&client, "uart_send_cancel", json!({"port": port}))
+    let r = call(client, "uart_send_cancel", json!({"port": port}))
         .await
         .expect("uart_send_cancel 调用失败");
     let v = r.structured_content.expect("应有结构化返回");
@@ -528,19 +542,25 @@ async fn loopback_send_file_all() {
         "应只发送部分: {v:?}"
     );
 
-    let r = call(&client, "uart_available", json!({"port": port}))
+    let r = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("uart_available 调用失败");
     let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["send"]["active"], json!(false));
     assert_eq!(v["send"]["last_reason"], json!("cancelled"));
+}
 
-    // ============ 场景 6b：显式 max_duration_ms 自动止损，默认阻塞语义不变 ============
-    let _ = call(&client, "uart_clear", json!({"port": port}))
+async fn limited_duration(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    port: &str,
+    tmp: &TempFile,
+    data: &[u8],
+) {
+    let _ = call(client, "uart_clear", json!({"port": port}))
         .await
         .expect("时限测试前 uart_clear 调用失败");
     let r = call(
-        &client,
+        client,
         "uart_send_file",
         json!({
             "port": port,
@@ -567,16 +587,22 @@ async fn loopback_send_file_all() {
         v["sent_bytes"].as_u64().unwrap() < data.len() as u64,
         "时限停止不应发完整文件: {v:?}"
     );
-    let r = call(&client, "uart_available", json!({"port": port}))
+    let r = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("时限停止后 uart_available 调用失败");
     let available = r.structured_content.expect("应有结构化返回");
     assert_eq!(available["send"]["active"], json!(false));
     assert_eq!(available["send"]["last_reason"], json!("duration_limit"));
+}
 
-    // ============ 场景 7：uart_close 并发中断，close→write 不产生副作用 ============
+async fn close_during_transfer(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    port: &str,
+    tmp: &TempFile,
+    data: &[u8],
+) {
     let client3 = client.clone();
-    let port3 = port.clone();
+    let port3 = port.to_owned();
     let path3 = tmp.path.clone();
     let send_task = tokio::spawn(async move {
         call(
@@ -586,10 +612,10 @@ async fn loopback_send_file_all() {
         )
         .await
     });
-    wait_for_send_active(&client, &port).await;
+    wait_for_send_active(client, port).await;
 
     let close_client = client.clone();
-    let close_port = port.clone();
+    let close_port = port.to_owned();
     let close_task = tokio::spawn(async move {
         call(&close_client, "uart_close", json!({"port": close_port})).await
     });
@@ -599,7 +625,7 @@ async fn loopback_send_file_all() {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let r = call(
-        &client,
+        client,
         "uart_write",
         json!({"port": port, "data": "CLOSE-RACE-WRITE", "mode": "text"}),
     )
@@ -640,14 +666,14 @@ async fn loopback_send_file_all() {
         "close 中断后 send_file 应返回 cancelled: {v:?}"
     );
     assert!(v["sent_bytes"].as_u64().unwrap() < data.len() as u64);
-    let r = call(&client, "uart_available", json!({"port": port}))
+    let r = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("uart_available 调用失败");
     let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["open"], json!(false), "close 后端口应已关闭");
 
     let r = call(
-        &client,
+        client,
         "uart_write",
         json!({"port": port, "data": "AFTER-CLOSE", "mode": "text"}),
     )
@@ -666,14 +692,8 @@ async fn loopback_send_file_all() {
             .contains("未打开"),
         "close 返回后的错误应明确说明端口未打开: {r:?}"
     );
-
-    // ============ 场景 8：原始 JSON-RPC 取消通知（notifications/cancelled） ============
-    raw_cancelled_notification_test(&port, &tmp.path).await;
-
-    client.cancel().await.expect("关闭客户端失败");
 }
-
-/// 场景 6：手写 JSON-RPC 帧（Content-Length 头），验证 `notifications/cancelled`
+/// 手写按行分隔的 JSON-RPC 帧，验证 `notifications/cancelled`
 /// 能中止进行中的 `uart_send_file`（rmcp 服务端收到取消通知会 cancel 请求级
 /// CancellationToken，发送循环在检查点退出）。
 async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
@@ -695,6 +715,7 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
         stdin.write_all(body.as_bytes()).await.unwrap();
         stdin.flush().await.unwrap();
     }
+
     async fn read_frame(reader: &mut BufReader<ChildStdout>) -> Value {
         // 逐行读取，跳过空行，直到解析出合法 JSON（newline-delimited）。
         loop {
@@ -710,6 +731,7 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
             // 非 JSON 行（理论上不会出现）继续读
         }
     }
+
     async fn read_frame_timeout(reader: &mut BufReader<ChildStdout>, what: &str) -> Value {
         match tokio::time::timeout(Duration::from_secs(10), read_frame(reader)).await {
             Ok(v) => v,

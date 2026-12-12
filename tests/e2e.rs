@@ -4,43 +4,10 @@
 //! 不依赖真实串口硬件（打开不存在的端口用于验证错误路径）；
 //! 回环硬件自测见 README。
 
-use rmcp::{
-    ClientHandler, RmcpError, ServiceExt,
-    model::{CallToolRequestParams, CallToolResult},
-    transport::TokioChildProcess,
-};
+mod common;
+use common::{TempFile, call, connect};
+use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use tokio::process::Command;
-
-#[derive(Clone, Default)]
-struct TestClient;
-
-impl ClientHandler for TestClient {}
-
-async fn connect() -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, TestClient>> {
-    let bin = env!("CARGO_BIN_EXE_ser2mcp");
-    let client = TestClient
-        .serve(
-            TokioChildProcess::new(Command::new(bin))
-                .map_err(RmcpError::transport_creation::<TokioChildProcess>)?,
-        )
-        .await?;
-    Ok(client)
-}
-
-async fn call(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
-    name: &str,
-    args: Value,
-) -> Result<CallToolResult, rmcp::service::ServiceError> {
-    client
-        .call_tool(
-            CallToolRequestParams::new(name.to_string())
-                .with_arguments(args.as_object().expect("args 必须是对象").clone()),
-        )
-        .await
-}
-
 fn structured_error_of(r: &CallToolResult) -> Option<String> {
     r.structured_content
         .as_ref()
@@ -195,6 +162,25 @@ async fn e2e_tool_registration_and_errors() {
             .unwrap_or_default();
         actual.sort_unstable();
         assert_eq!(actual, *expected, "{name} 参数字段与完整契约不一致");
+        let required: &[&str] = match *name {
+            "uart_list_ports" => &[],
+            "uart_send_estimate" => &["path"],
+            "uart_send_file" => &["path", "port"],
+            "uart_write" | "uart_exchange" => &["data", "port"],
+            "uart_expect" => &["pattern", "port"],
+            "uart_expect_send" => &["pattern", "port", "reply"],
+            _ => &["port"],
+        };
+        let mut actual_required: Vec<_> = tool
+            .input_schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        actual_required.sort_unstable();
+        assert_eq!(actual_required, required, "{name} 必填参数不一致");
     }
 
     // 工具应带 description 与参数 schema
@@ -662,31 +648,6 @@ async fn e2e_text_escaped_and_newline_params() {
     assert!(r.is_error.unwrap_or(false), "未知字段应触发 invalid_params");
 
     client.cancel().await.expect("关闭客户端失败");
-}
-
-/// 创建临时文件（写入内容），返回 (路径, 清理句柄)；Drop 时删除。
-struct TempFile {
-    path: std::path::PathBuf,
-}
-
-impl TempFile {
-    fn new(name: &str, content: &[u8]) -> Self {
-        // 进程内唯一计数器避免并行测试临时文件命名冲突（as_nanos 可能碰撞）。
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ser2mcp-e2e-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::write(&path, content).expect("写临时文件失败");
-        Self { path }
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// uart_send_estimate / uart_send_file / uart_send_cancel 的参数校验与错误路径
