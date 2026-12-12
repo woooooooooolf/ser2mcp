@@ -12,11 +12,11 @@
 /// ```
 pub fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
-    for (i, b) in bytes.iter().enumerate() {
+    for (i, &b) in bytes.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str(&format!("{b:02X}"));
+        push_hex_byte(&mut out, b);
     }
     out
 }
@@ -86,16 +86,15 @@ fn hex_val(b: u8) -> u8 {
     }
 }
 
-/// 判断字节序列是否为安全可打印文本（用于 text 模式返回）。
+/// 判断字节序列是否为可打印文本（用于 text 模式返回）。
 ///
-/// 全部字节位于可打印 ASCII（0x20..=0x7E）或合法 UTF-8 多字节序列时视为文本。
+/// 接受有效 UTF-8 的非控制字符，以及换行、回车和制表符。
 pub fn is_text(bytes: &[u8]) -> bool {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s
-            .chars()
-            .all(|c| !c.is_control() || c == '\n' || c == '\r' || c == '\t'),
-        Err(_) => false,
-    }
+    std::str::from_utf8(bytes).is_ok_and(|text| text.chars().all(is_text_char))
+}
+
+fn is_text_char(ch: char) -> bool {
+    !ch.is_control() || matches!(ch, '\r' | '\n' | '\t')
 }
 
 /// 将字节序列编码为"文本为主、非文本字节转义"的字符串（text-escaped 模式返回）。
@@ -120,72 +119,42 @@ pub fn is_text(bytes: &[u8]) -> bool {
 /// ```
 pub fn encode_escaped(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            out.push_str("\\\\");
-            i += 1;
-        } else if matches!(b, b'\r' | b'\n' | b'\t') {
-            out.push(b as char);
-            i += 1;
-        } else if b < 0x80 {
-            if b.is_ascii_control() {
-                push_hex_escape(&mut out, b);
+    // 每个合法片段只解析一次，片段后的非法字节不改变前面文本的转义规则。
+    for chunk in bytes.utf8_chunks() {
+        let text = chunk.valid();
+        let mut start = 0;
+        for (index, ch) in text.char_indices() {
+            if ch != '\\' && is_text_char(ch) {
+                continue;
+            }
+            // 普通文本整段复制。控制字符保留原始字节，含 UTF-8 表达的 C1。
+            out.push_str(&text[start..index]);
+            start = index + ch.len_utf8();
+            if ch == '\\' {
+                out.push_str("\\\\");
             } else {
-                out.push(b as char);
-            }
-            i += 1;
-        } else {
-            // 多字节 UTF-8：解码一个完整字符
-            match std::str::from_utf8(&bytes[i..]) {
-                Ok(s) => {
-                    let ch = s.chars().next().expect("非空切片必有字符");
-                    if ch.is_control() {
-                        // C1 控制符（U+0080..U+009F）等：逐字节转义
-                        for &cb in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
-                            push_hex_escape(&mut out, cb);
-                        }
-                    } else {
-                        out.push(ch);
-                    }
-                    i += ch.len_utf8();
-                }
-                Err(e) => {
-                    let valid = e.valid_up_to();
-                    if valid > 0 {
-                        // 合法前缀按字符处理（与控制字符转义规则一致）
-                        let prefix = std::str::from_utf8(&bytes[i..i + valid])
-                            .expect("valid_up_to 内必合法");
-                        for ch in prefix.chars() {
-                            if ch.is_control() {
-                                for &cb in ch.encode_utf8(&mut [0u8; 4]).as_bytes() {
-                                    push_hex_escape(&mut out, cb);
-                                }
-                            } else {
-                                out.push(ch);
-                            }
-                        }
-                        i += valid;
-                    } else {
-                        // 非法 UTF-8 起始字节：单字节转义
-                        push_hex_escape(&mut out, b);
-                        i += 1;
-                    }
+                for &byte in &text.as_bytes()[index..start] {
+                    push_hex_escape(&mut out, byte);
                 }
             }
+        }
+        out.push_str(&text[start..]);
+        for &byte in chunk.invalid() {
+            push_hex_escape(&mut out, byte);
         }
     }
     out
 }
 
-/// 向 `out` 追加 `\xNN` 转义（大写十六进制）。
-fn push_hex_escape(out: &mut String, b: u8) {
+fn push_hex_escape(out: &mut String, byte: u8) {
+    out.push_str("\\x");
+    push_hex_byte(out, byte);
+}
+
+fn push_hex_byte(out: &mut String, byte: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    out.push('\\');
-    out.push('x');
-    out.push(HEX[(b >> 4) as usize] as char);
-    out.push(HEX[(b & 0x0F) as usize] as char);
+    out.push(HEX[(byte >> 4) as usize] as char);
+    out.push(HEX[(byte & 0x0F) as usize] as char);
 }
 
 #[cfg(test)]
@@ -297,5 +266,51 @@ mod tests {
             encode_escaped(input),
             "\\x1B[1;34mbin\\x1B[m  \\x1B[1;36mlib32\\x1B[m\r\n# "
         );
+    }
+
+    #[test]
+    fn escaped_invalid_suffix_preserves_printable_prefix_rules() {
+        let literal = b"\xe4\xb8\xad\\xFF\xfe";
+        let binary = b"\xe4\xb8\xad\xff\xfe";
+        assert_eq!(encode_escaped(literal), r"中\\xFF\xFE");
+        assert_eq!(encode_escaped(binary), r"中\xFF\xFE");
+        assert_eq!(
+            encode_escaped(b"\xe4\xb8\xad\r\n\t\\\xc2\x9b\xe4\xb8"),
+            "中\r\n\t\\\\\\xC2\\x9B\\xE4\\xB8"
+        );
+    }
+
+    #[test]
+    fn escaped_bytes_roundtrip_mixed_text_and_binary() {
+        // 独立解码转义，确保混合日志中任何字节都可还原。
+        fn unescape(text: &str) -> Vec<u8> {
+            let mut bytes = text.bytes();
+            let mut result = Vec::new();
+            while let Some(byte) = bytes.next() {
+                if byte == b'\\' {
+                    match bytes.next() {
+                        Some(b'\\') => result.push(b'\\'),
+                        Some(b'x') => {
+                            let pair = [bytes.next().unwrap(), bytes.next().unwrap()];
+                            result.push(
+                                u8::from_str_radix(std::str::from_utf8(&pair).unwrap(), 16)
+                                    .unwrap(),
+                            );
+                        }
+                        _ => panic!("未知转义"),
+                    }
+                } else {
+                    result.push(byte);
+                }
+            }
+            result
+        }
+
+        let mut mixed = Vec::new();
+        for byte in 0..=u8::MAX {
+            mixed.extend_from_slice("中文🚀\\x00\r\n\t".as_bytes());
+            mixed.extend_from_slice(&[byte, byte.wrapping_add(1), 0xff]);
+        }
+        assert_eq!(unescape(&encode_escaped(&mixed)), mixed);
     }
 }
