@@ -53,7 +53,7 @@ pub struct Estimate {
     pub mode: String,
     /// 分片大小（原始字节）。
     pub chunk_size: usize,
-    /// 片间间隔（毫秒）。
+    /// 每片写完后的间隔（毫秒），包括最后一片。
     pub gap_ms: u64,
     /// 波特率。
     pub baudrate: u32,
@@ -82,7 +82,7 @@ pub fn estimate(
         SendMode::Text => (
             file_size,
             raw_chunks,
-            "text: sent = file_size; chunks = ceil(file_size/chunk_size); time = sent × 10 / baudrate + chunks × gap_ms",
+            "text: sent = file_size; chunks = ceil(file_size/chunk_size); time_ms = floor(sent × 10000 / baudrate) + chunks × gap_ms",
         ),
         SendMode::Base64 => {
             let enc = file_size.div_ceil(3) * 4;
@@ -90,7 +90,7 @@ pub fn estimate(
             (
                 enc + newlines,
                 estimate_base64_chunks(file_size, chunk_size as u64),
-                "base64: sent = ceil(file_size/3)×4 + 换行数; chunks = 实际编码写入片数（含末尾收尾/换行片）; time = sent × 10 / baudrate + chunks × gap_ms",
+                "base64: sent = ceil(file_size/3)×4 + 换行数; chunks = 实际编码写入片数（含末尾收尾/换行片）; time_ms = floor(sent × 10000 / baudrate) + chunks × gap_ms",
             )
         }
     };
@@ -133,7 +133,7 @@ fn estimate_base64_chunks(file_size: u64, chunk_size: u64) -> u64 {
 ///   `BASE64_LINE_WIDTH` 行宽跨片连续断行（`\n`），文件末尾补 `\n` 保证
 ///   对端 icanon 行读能收到最后一行。
 ///
-/// 读取文件失败时产出 `Err` 后终止（`None`），错误信息含路径。
+/// 读取文件失败时产出 `Err` 后终止（`None`）。
 pub struct ChunkIter {
     file: File,
     mode: SendMode,

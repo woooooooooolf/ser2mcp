@@ -3,15 +3,9 @@
 //! 默认以 stdio 传输方式启动 MCP 服务器，供任何 MCP 客户端（AI 助手）调用；
 //! 也提供 `--list-ports` / `--version` / `--help` 等命令行辅助能力。
 
-mod hex;
-mod manager;
-mod reader;
-mod ring;
-mod sendfile;
-mod server;
-
 use anyhow::Result;
 use rmcp::{ServiceExt, transport::stdio};
+use ser2mcp::{manager, server};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = r#"ser2mcp - UART 串口 MCP 服务器

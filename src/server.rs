@@ -27,19 +27,20 @@
 //! `read_mode="text-escaped"` 文本为主、非文本字节 `\xNN` 转义（不降级）；
 //! 发送侧可经 `newline` 参数（none/lf/crlf）显式追加行尾。
 
+use std::fs::File;
 use std::sync::Arc;
 
 use rmcp::{
     ErrorData as McpError, ServerHandler, handler::server::wrapper::Parameters, model::*, tool,
     tool_handler, tool_router,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::hex;
 use crate::manager::{
-    self, DEFAULT_BUFFER_SIZE, DEFAULT_IDLE_MS, DEFAULT_MAX_BYTES, DEFAULT_READ_TIMEOUT_MS,
-    DEFAULT_TIMEOUT_MS, MAX_BUFFER_SIZE, MAX_PATTERN_SIZE, PortConfig, ReadReason, SerialManager,
+    self, DEFAULT_BUFFER_SIZE, DEFAULT_IDLE_MS, DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_MS,
+    MAX_BUFFER_SIZE, MAX_PATTERN_SIZE, PortConfigPatch, ReadReason, SerialManager,
 };
 use crate::sendfile;
 
@@ -86,9 +87,8 @@ pub struct OpenArgs {
     pub stop_bits: Option<u8>,
     /// 流控 none/software/hardware，默认 none。
     pub flow_control: Option<String>,
-    /// 读线程的串口读超时（毫秒），默认 500。
-    /// 在事件驱动/非阻塞读线程下仅作为 `read()` 的安全上限（检测异常超时），
-    /// 不再影响读写延迟；板端命令执行时间较长时可适当调大。
+    /// 串口句柄的 I/O 超时（毫秒），默认 500。具体读写行为取决于平台及驱动。
+    /// 等待设备响应的时长通过 read、exchange 或 expect 系列的 timeout_ms 设置。
     pub read_timeout_ms: Option<u64>,
     /// 上行环形缓冲大小（字节），默认 1048576（1 MiB），范围 1..=16777216（16 MiB）；
     /// 写满覆盖最旧数据并计数溢出。
@@ -113,7 +113,8 @@ pub struct ConfigureArgs {
     pub stop_bits: Option<u8>,
     /// 流控 none/software/hardware。
     pub flow_control: Option<String>,
-    /// 读超时（毫秒，仅作读安全上限，不影响延迟）。
+    /// 设置串口句柄的 I/O 超时（毫秒）。平台和驱动会影响读写超时的实际效果。
+    /// 等待设备响应时请设置相应工具的 timeout_ms。
     pub read_timeout_ms: Option<u64>,
 }
 
@@ -141,7 +142,7 @@ pub struct ReadArgs {
     /// 空闲判定阈值（毫秒）：以收到最后一个字节为起点，持续该时长无新数据
     /// 且驱动侧无残留字节即返回（响应内部静默间隙），默认 300。
     pub idle_ms: Option<u64>,
-    /// 未读字节数达到该值立即返回（防堆积），默认 65536。
+    /// 未读字节数达到该阈值时返回全部未读数据，实际返回字节数可能更大。默认 65536。
     pub max_bytes: Option<usize>,
     /// 总等待超时（毫秒），默认 5000，上限 300000（5 分钟）。
     pub timeout_ms: Option<u64>,
@@ -165,7 +166,7 @@ pub struct ExchangeArgs {
     /// 空闲判定阈值（毫秒）：以收到最后一个字节为起点，持续该时长无新数据
     /// 且驱动侧无残留字节即返回（响应内部静默间隙），默认 300。
     pub idle_ms: Option<u64>,
-    /// 未读字节数达到该值立即返回，默认 65536。
+    /// 观察到新数据且未读字节数达到该阈值时，返回全部未读数据。默认 65536。
     pub max_bytes: Option<usize>,
     /// 总等待超时（毫秒），默认 5000，上限 300000（5 分钟）。
     pub timeout_ms: Option<u64>,
@@ -273,7 +274,7 @@ pub struct SendFileArgs {
     /// 分片大小（原始字节），默认 256，范围 1..=1048576（1 MiB）。
     /// 模型须依据对端 tty 缓冲限制与波特率选择，宁小勿大。
     pub chunk_size: Option<usize>,
-    /// 片间间隔（毫秒），默认 0，上限 60000（每片写完 flush 已天然限速到波特率上限）。
+    /// 每片写完后的间隔（毫秒），包括最后一片。默认 0，上限 60000。
     pub gap_ms: Option<u64>,
     /// 可选自动止损时限（毫秒，必须 >= 1）。默认不限制并保持阻塞等待；长传输或
     /// 宿主并发能力未知时建议根据 estimate 与宿主调用超时显式设置。达到时限后在
@@ -285,13 +286,13 @@ pub struct SendFileArgs {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendEstimateArgs {
-    /// 本地文件路径（只读元数据，不发送）。
+    /// 本地普通文件路径。打开文件验证可读性并读取元数据，不发送内容。
     pub path: String,
     /// 编码：text（默认）/ base64。
     pub mode: Option<String>,
     /// 分片大小（原始字节），默认 256，范围 1..=1048576（1 MiB）。
     pub chunk_size: Option<usize>,
-    /// 片间间隔（毫秒），默认 0，上限 60000。
+    /// 每片写完后的间隔（毫秒），包括最后一片。默认 0，上限 60000。
     pub gap_ms: Option<u64>,
     /// 波特率，默认 115200。
     pub baudrate: Option<u32>,
@@ -305,186 +306,351 @@ pub struct SendCancelArgs {
     pub port: String,
 }
 
+fn invalid_params(message: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
+    McpError::invalid_params(message, None)
+}
+
+// 参数错误在调用管理器前通过 ? 返回。设备操作失败仍走工具层的结构化错误通道。
+fn tool_result<T>(result: Result<T, String>, success: impl FnOnce(T) -> Value) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::structured(success(value)),
+        Err(error) => CallToolResult::structured_error(json!({ "error": error })),
+    }
+}
+
 fn require_port(port: &str) -> Result<(), McpError> {
     if port.trim().is_empty() {
-        Err(McpError::invalid_params("port 不能为空", None))
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_buffer_size(value: usize) -> Result<(), McpError> {
-    if value == 0 || value > MAX_BUFFER_SIZE {
-        return Err(McpError::invalid_params(
-            format!("buffer_size must be in 1..={MAX_BUFFER_SIZE} bytes"),
-            None,
-        ));
+        return Err(invalid_params("port 不能为空"));
     }
     Ok(())
 }
 
-fn validate_chunk_size(value: usize) -> Result<(), McpError> {
-    if value == 0 || value > sendfile::MAX_CHUNK_SIZE {
-        return Err(McpError::invalid_params(
-            format!(
+// 保持 open 和 configure 的独立 Schema。仅在反序列化之后共用串口参数校验。
+fn port_patch(
+    baudrate: Option<u32>,
+    data_bits: Option<u8>,
+    parity: Option<&str>,
+    stop_bits: Option<u8>,
+    flow_control: Option<&str>,
+    read_timeout_ms: Option<u64>,
+) -> Result<PortConfigPatch, McpError> {
+    Ok(PortConfigPatch {
+        baudrate: baudrate
+            .map(manager::parse_baudrate)
+            .transpose()
+            .map_err(invalid_params)?,
+        data_bits: data_bits
+            .map(manager::parse_data_bits)
+            .transpose()
+            .map_err(invalid_params)?,
+        parity: parity
+            .map(manager::parse_parity)
+            .transpose()
+            .map_err(invalid_params)?,
+        stop_bits: stop_bits
+            .map(manager::parse_stop_bits)
+            .transpose()
+            .map_err(invalid_params)?,
+        flow_control: flow_control
+            .map(manager::parse_flow_control)
+            .transpose()
+            .map_err(invalid_params)?,
+        read_timeout_ms,
+    })
+}
+
+struct FileOptions {
+    mode: sendfile::SendMode,
+    chunk_size: usize,
+    gap_ms: u64,
+}
+
+impl FileOptions {
+    fn parse(
+        mode: Option<&str>,
+        chunk_size: Option<usize>,
+        gap_ms: Option<u64>,
+    ) -> Result<Self, McpError> {
+        let mode = sendfile::SendMode::parse(mode.unwrap_or("text")).map_err(invalid_params)?;
+        let chunk_size = chunk_size.unwrap_or(sendfile::DEFAULT_CHUNK_SIZE);
+        if chunk_size == 0 {
+            return Err(invalid_params("chunk_size 必须 ≥ 1"));
+        }
+        if chunk_size > sendfile::MAX_CHUNK_SIZE {
+            return Err(invalid_params(format!(
                 "chunk_size must be in 1..={} bytes",
                 sendfile::MAX_CHUNK_SIZE
-            ),
-            None,
-        ));
+            )));
+        }
+        let gap_ms = gap_ms.unwrap_or(0);
+        if gap_ms > manager::MAX_SEND_GAP_MS {
+            return Err(invalid_params(format!(
+                "gap_ms 超出上限 {}ms（发送期间其它需要 I/O 锁的工具调用会排队）",
+                manager::MAX_SEND_GAP_MS
+            )));
+        }
+        Ok(Self {
+            mode,
+            chunk_size,
+            gap_ms,
+        })
     }
-    Ok(())
 }
 
-fn validate_read_timeout(value: u64) -> Result<(), McpError> {
-    if value > manager::MAX_READ_TIMEOUT_MS {
-        return Err(McpError::invalid_params(
-            format!(
+/// 先排除目录、管道等非常规文件。用实际打开的同一句柄确认类型、获取长度并读取。
+fn open_send_file(path: &str) -> Result<(File, u64), McpError> {
+    if path.trim().is_empty() {
+        return Err(invalid_params("path 不能为空"));
+    }
+    let access_error = |error| invalid_params(format!("无法访问文件 {path}: {error}"));
+    let not_file = || invalid_params(format!("{path} 不是普通文件"));
+    if !std::fs::metadata(path).map_err(access_error)?.is_file() {
+        return Err(not_file());
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 避免路径在两次检查之间被替换为 FIFO 时，打开操作无限等待写端。
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| invalid_params(format!("打开文件 {path} 失败: {error}")))?;
+    let metadata = file.metadata().map_err(access_error)?;
+    if !metadata.is_file() {
+        return Err(not_file());
+    }
+    Ok((file, metadata.len()))
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum InputMode {
+    Hex,
+    Text,
+}
+
+impl InputMode {
+    fn parse(mode: Option<&str>) -> Result<Self, McpError> {
+        match mode.unwrap_or("hex").to_ascii_lowercase().as_str() {
+            "hex" => Ok(Self::Hex),
+            "text" => Ok(Self::Text),
+            "text-escaped" => Err(invalid_params(
+                "text-escaped 仅用于返回编码（read_mode），发送编码仅支持 hex 或 text",
+            )),
+            other => Err(invalid_params(format!(
+                "mode 仅支持 hex 或 text，收到 {other:?}"
+            ))),
+        }
+    }
+
+    fn bytes(self, data: &str) -> Result<Vec<u8>, McpError> {
+        match self {
+            Self::Hex => hex::decode(data).map_err(invalid_params),
+            Self::Text => Ok(data.as_bytes().to_vec()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Hex,
+    Text,
+    Escaped,
+}
+
+impl ReadMode {
+    fn parse(mode: Option<&str>) -> Result<Self, McpError> {
+        match mode.unwrap_or("hex").to_ascii_lowercase().as_str() {
+            "hex" => Ok(Self::Hex),
+            "text" => Ok(Self::Text),
+            "text-escaped" => Ok(Self::Escaped),
+            other => Err(invalid_params(format!(
+                "read_mode 仅支持 hex、text 或 text-escaped，收到 {other:?}"
+            ))),
+        }
+    }
+
+    fn encode(self, bytes: &[u8]) -> (String, &'static str) {
+        match self {
+            Self::Hex => (hex::encode(bytes), "hex"),
+            Self::Escaped => (hex::encode_escaped(bytes), "text-escaped"),
+            Self::Text if hex::is_text(bytes) => {
+                (String::from_utf8_lossy(bytes).into_owned(), "text")
+            }
+            Self::Text => (hex::encode(bytes), "hex (text 降级)"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Newline {
+    None,
+    Lf,
+    CrLf,
+}
+
+impl Newline {
+    fn parse(value: Option<&str>) -> Result<Self, McpError> {
+        match value.unwrap_or("none").to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "lf" => Ok(Self::Lf),
+            "crlf" => Ok(Self::CrLf),
+            other => Err(invalid_params(format!(
+                "newline 仅支持 none、lf 或 crlf，收到 {other:?}"
+            ))),
+        }
+    }
+
+    fn append(self, mut data: Vec<u8>) -> Vec<u8> {
+        match self {
+            Self::Lf => data.push(b'\n'),
+            Self::CrLf => data.extend_from_slice(b"\r\n"),
+            Self::None => {}
+        }
+        data
+    }
+}
+
+/// write 和 exchange 可以仅发送行尾。expect_send 则要求追加行尾前 reply 非空。
+struct Payload {
+    bytes: Vec<u8>,
+    mode: InputMode,
+    newline: Newline,
+}
+
+impl Payload {
+    fn parse(data: &str, mode: Option<&str>, newline: Option<&str>) -> Result<Self, McpError> {
+        let mode = InputMode::parse(mode)?;
+        let newline = Newline::parse(newline)?;
+        let bytes = mode.bytes(data)?;
+        Ok(Self {
+            bytes,
+            mode,
+            newline,
+        })
+    }
+}
+
+struct ReadOptions {
+    idle_ms: u64,
+    max_bytes: usize,
+    timeout_ms: u64,
+    mode: ReadMode,
+}
+
+impl ReadOptions {
+    fn parse(
+        idle_ms: Option<u64>,
+        max_bytes: Option<usize>,
+        timeout_ms: Option<u64>,
+        mode: Option<&str>,
+    ) -> Result<Self, McpError> {
+        let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        if timeout_ms > manager::MAX_READ_TIMEOUT_MS {
+            return Err(invalid_params(format!(
                 "timeout_ms exceeds the limit of {}ms",
                 manager::MAX_READ_TIMEOUT_MS
-            ),
-            None,
-        ));
-    }
-    Ok(())
-}
-
-fn validate_pattern_size(value: &[u8]) -> Result<(), McpError> {
-    if value.len() > MAX_PATTERN_SIZE {
-        return Err(McpError::invalid_params(
-            format!("pattern exceeds the limit of {MAX_PATTERN_SIZE} bytes"),
-            None,
-        ));
-    }
-    Ok(())
-}
-
-/// 校验发送文件：path 非空、存在、是普通文件、可读；返回文件字节数。
-fn send_file_meta(path: &str) -> Result<u64, String> {
-    if path.trim().is_empty() {
-        return Err("path 不能为空".into());
-    }
-    let meta = std::fs::metadata(path).map_err(|e| format!("无法访问文件 {path}: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("{path} 不是普通文件"));
-    }
-    // 打开验证可读（权限问题在这里暴露）。
-    std::fs::File::open(path).map_err(|e| format!("打开文件 {path} 失败: {e}"))?;
-    Ok(meta.len())
-}
-
-/// 校验发送编码模式：hex 或 text（text-escaped 仅用于返回侧）。
-fn parse_send_mode(s: &str) -> Result<(), String> {
-    match s.to_ascii_lowercase().as_str() {
-        "hex" | "text" => Ok(()),
-        "text-escaped" => {
-            Err("text-escaped 仅用于返回编码（read_mode），发送编码仅支持 hex 或 text".into())
+            )));
         }
-        other => Err(format!("mode 仅支持 hex 或 text，收到 {other:?}")),
+        Ok(Self {
+            idle_ms: idle_ms.unwrap_or(DEFAULT_IDLE_MS),
+            max_bytes: max_bytes.unwrap_or(DEFAULT_MAX_BYTES).max(1),
+            timeout_ms,
+            mode: ReadMode::parse(mode)?,
+        })
+    }
+
+    fn result(&self, outcome: manager::ReadOutcome) -> Value {
+        let (data, used_mode) = self.mode.encode(&outcome.data);
+        json!({
+            "data": data,
+            "bytes": outcome.data.len(),
+            "mode": used_mode,
+            "reason": match outcome.reason {
+                ReadReason::Idle => "idle",
+                ReadReason::MaxBytes => "max_bytes",
+                ReadReason::Timeout => "timeout",
+            },
+            "overflow_delta": outcome.overflow_delta,
+            "overflow_total": outcome.overflow_total,
+            "buffered_bytes": outcome.buffered,
+            "pending": outcome.buffered > 0,
+            "new_data_observed": outcome.new_data_observed,
+        })
     }
 }
 
-/// 校验返回编码模式：hex、text 或 text-escaped。
-fn parse_recv_mode(s: &str) -> Result<(), String> {
-    match s.to_ascii_lowercase().as_str() {
-        "hex" | "text" | "text-escaped" => Ok(()),
-        other => Err(format!(
-            "read_mode 仅支持 hex、text 或 text-escaped，收到 {other:?}"
-        )),
+fn parse_pattern(pattern: &str, mode: Option<&str>) -> Result<Vec<u8>, McpError> {
+    let pattern = InputMode::parse(mode)?.bytes(pattern)?;
+    if pattern.is_empty() {
+        return Err(invalid_params("pattern 不能为空"));
     }
+    if pattern.len() > MAX_PATTERN_SIZE {
+        return Err(invalid_params(format!(
+            "pattern exceeds the limit of {MAX_PATTERN_SIZE} bytes"
+        )));
+    }
+    Ok(pattern)
 }
 
-/// 校验换行参数：none / lf / crlf。
-fn parse_newline(s: &str) -> Result<(), String> {
-    match s.to_ascii_lowercase().as_str() {
-        "none" | "lf" | "crlf" => Ok(()),
-        other => Err(format!("newline 仅支持 none、lf 或 crlf，收到 {other:?}")),
+fn expect_options(
+    timeout_ms: Option<u64>,
+    consume: Option<bool>,
+    match_scope: Option<&str>,
+    ignore_ansi: Option<bool>,
+) -> Result<manager::ExpectOptions, McpError> {
+    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if timeout_ms > manager::MAX_EXPECT_TIMEOUT_MS {
+        return Err(invalid_params(format!(
+            "timeout_ms 超出上限 {}ms（expect 期间其它需要 I/O 锁的工具调用会排队）",
+            manager::MAX_EXPECT_TIMEOUT_MS
+        )));
     }
-}
-
-/// 校验 expect 匹配范围：buffer（兼容默认）/ new（仅调用后新数据）。
-fn parse_match_scope(s: &str) -> Result<manager::MatchScope, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "buffer" => Ok(manager::MatchScope::Buffer),
-        "new" => Ok(manager::MatchScope::New),
-        other => Err(format!("match_scope 仅支持 buffer 或 new，收到 {other:?}")),
-    }
-}
-
-fn match_scope_str(scope: manager::MatchScope) -> &'static str {
-    match scope {
-        manager::MatchScope::Buffer => "buffer",
-        manager::MatchScope::New => "new",
-    }
-}
-
-/// 按 newline 参数在发送数据末尾追加行尾字节（none 时原样）。
-fn apply_newline(mut data: Vec<u8>, newline: &str) -> Vec<u8> {
-    match newline {
-        "lf" => data.extend_from_slice(b"\n"),
-        "crlf" => data.extend_from_slice(b"\r\n"),
-        _ => {}
-    }
-    data
-}
-
-/// 按 mode 编码发送数据（大小写不敏感）。
-fn encode_send(data: &str, mode: &str) -> Result<Vec<u8>, String> {
-    match mode.to_ascii_lowercase().as_str() {
-        "hex" => hex::decode(data),
-        "text" => Ok(data.as_bytes().to_vec()),
-        _ => Err(format!("mode 仅支持 hex 或 text，收到 {mode:?}")),
-    }
-}
-
-/// 按 mode 编码返回数据（大小写不敏感）：
-/// - `hex`：全 hex；
-/// - `text-escaped`：文本为主，非文本字节 `\xNN` 转义（恒为合法文本，不降级）；
-/// - `text`：合法文本原样，非法时整体降级为 hex。
-fn encode_recv(bytes: &[u8], mode: &str) -> (String, String) {
-    match mode.to_ascii_lowercase().as_str() {
-        "hex" => (hex::encode(bytes), "hex".to_string()),
-        "text-escaped" => (hex::encode_escaped(bytes), "text-escaped".to_string()),
-        _ => {
-            if hex::is_text(bytes) {
-                (
-                    String::from_utf8_lossy(bytes).into_owned(),
-                    "text".to_string(),
-                )
-            } else {
-                (hex::encode(bytes), "hex (text 降级)".to_string())
-            }
+    let match_scope = match match_scope
+        .unwrap_or("buffer")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "buffer" => manager::MatchScope::Buffer,
+        "new" => manager::MatchScope::New,
+        other => {
+            return Err(invalid_params(format!(
+                "match_scope 仅支持 buffer 或 new，收到 {other:?}"
+            )));
         }
-    }
+    };
+    Ok(manager::ExpectOptions {
+        timeout_ms,
+        consume: consume.unwrap_or(true),
+        match_scope,
+        ignore_ansi: ignore_ansi.unwrap_or(false),
+    })
 }
 
-fn read_reason_str(r: ReadReason) -> &'static str {
-    match r {
-        ReadReason::Idle => "idle",
-        ReadReason::MaxBytes => "max_bytes",
-        ReadReason::Timeout => "timeout",
-    }
-}
-
-/// 构造 expect 系列工具（uart_expect / uart_expect_send）的统一返回值。
 fn expect_result(
     outcome: manager::ExpectOutcome,
     pattern: &str,
-    read_mode: &str,
-    newline: &str,
-    match_scope: manager::MatchScope,
-    ignore_ansi: bool,
-) -> CallToolResult {
-    let (data, used_mode) = encode_recv(&outcome.data, read_mode);
-    CallToolResult::structured(json!({
+    read_mode: ReadMode,
+    newline: Newline,
+    options: manager::ExpectOptions,
+) -> Value {
+    let (data, used_mode) = read_mode.encode(&outcome.data);
+    json!({
         "matched": outcome.matched,
         "pattern": pattern,
         "data": data,
         "bytes": outcome.data.len(),
         "mode": used_mode,
         "newline": newline,
-        "match_scope": match_scope_str(match_scope),
-        "ignore_ansi": ignore_ansi,
+        "match_scope": match options.match_scope {
+            manager::MatchScope::Buffer => "buffer",
+            manager::MatchScope::New => "new",
+        },
+        "ignore_ansi": options.ignore_ansi,
         "written": outcome.written,
         "reason": match outcome.reason {
             manager::ExpectReason::Matched => "matched",
@@ -494,7 +660,7 @@ fn expect_result(
         "overflow_total": outcome.overflow_total,
         "buffered_bytes": outcome.buffered,
         "pending": outcome.buffered > 0,
-    }))
+    })
 }
 
 /// MCP 服务器主体。
@@ -517,10 +683,10 @@ impl Ser2Mcp {
         description = "枚举本机当前可用的串口（名称、类型、USB 描述）。串口被占用时可能不出现；相同 USB serial 对应多个 COM 项时，可能是同一芯片暴露的多个串口实例，不能只凭 serial 合并。"
     )]
     async fn uart_list_ports(&self) -> Result<CallToolResult, McpError> {
-        match self.manager.list_ports() {
-            Ok(ports) => Ok(CallToolResult::structured(json!({ "ports": ports }))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+        Ok(tool_result(
+            self.manager.list_ports(),
+            |ports| json!({ "ports": ports }),
+        ))
     }
 
     /// 打开串口并启动事件驱动读线程（持续把上行数据囤积进环形缓冲）。
@@ -535,58 +701,29 @@ impl Ser2Mcp {
         Parameters(args): Parameters<OpenArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let baudrate = match args.baudrate.map(manager::parse_baudrate) {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => PortConfig::default().baudrate,
-        };
-        let data_bits = match args.data_bits.map(manager::parse_data_bits) {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => PortConfig::default().data_bits,
-        };
-        let parity = match args.parity.as_deref().map(manager::parse_parity) {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => PortConfig::default().parity,
-        };
-        let stop_bits = match args.stop_bits.map(manager::parse_stop_bits) {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => PortConfig::default().stop_bits,
-        };
-        let flow_control = match args
-            .flow_control
-            .as_deref()
-            .map(manager::parse_flow_control)
-        {
-            Some(Ok(v)) => v,
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => PortConfig::default().flow_control,
-        };
-        let read_timeout_ms = args.read_timeout_ms.unwrap_or(DEFAULT_READ_TIMEOUT_MS);
+        let patch = port_patch(
+            args.baudrate,
+            args.data_bits,
+            args.parity.as_deref(),
+            args.stop_bits,
+            args.flow_control.as_deref(),
+            args.read_timeout_ms,
+        )?;
         let buffer_size = args.buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE);
-        validate_buffer_size(buffer_size)?;
-        let discard_on_open = args.discard_on_open.unwrap_or(true);
-
-        match self.manager.open(
-            &args.port,
-            baudrate,
-            data_bits,
-            parity,
-            stop_bits,
-            flow_control,
-            read_timeout_ms,
-            buffer_size,
-            discard_on_open,
-        ) {
-            Ok(()) => {
-                let info = self.manager.available(&args.port);
-                tracing::info!(port = %args.port, baudrate, "串口已打开");
-                Ok(CallToolResult::structured(json!(info)))
-            }
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
+        if !(1..=MAX_BUFFER_SIZE).contains(&buffer_size) {
+            return Err(invalid_params(format!(
+                "buffer_size must be in 1..={MAX_BUFFER_SIZE} bytes"
+            )));
         }
+        let config = patch.into_config(buffer_size);
+        let baudrate = config.baudrate;
+        let result =
+            self.manager
+                .open_configured(&args.port, config, args.discard_on_open.unwrap_or(true));
+        Ok(tool_result(result, |()| {
+            tracing::info!(port = %args.port, baudrate, "串口已打开");
+            json!(self.manager.available(&args.port))
+        }))
     }
 
     /// 运行时重配置已打开的串口（仅更新传入的参数项）。
@@ -598,53 +735,18 @@ impl Ser2Mcp {
         Parameters(args): Parameters<ConfigureArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let baudrate = match args.baudrate.map(manager::parse_baudrate) {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => None,
-        };
-        let data_bits = match args.data_bits.map(manager::parse_data_bits) {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => None,
-        };
-        let parity = match args.parity.as_deref().map(manager::parse_parity) {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => None,
-        };
-        let stop_bits = match args.stop_bits.map(manager::parse_stop_bits) {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => None,
-        };
-        let flow_control = match args
-            .flow_control
-            .as_deref()
-            .map(manager::parse_flow_control)
-        {
-            Some(Ok(v)) => Some(v),
-            Some(Err(e)) => return Err(McpError::invalid_params(e, None)),
-            None => None,
-        };
-        match self
-            .manager
-            .configure(
-                &args.port,
-                baudrate,
-                data_bits,
-                parity,
-                stop_bits,
-                flow_control,
-                args.read_timeout_ms,
-            )
-            .await
-        {
-            Ok(()) => Ok(CallToolResult::structured(json!(
-                self.manager.available(&args.port)
-            ))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+        let patch = port_patch(
+            args.baudrate,
+            args.data_bits,
+            args.parity.as_deref(),
+            args.stop_bits,
+            args.flow_control.as_deref(),
+            args.read_timeout_ms,
+        )?;
+        let result = self.manager.configure_patch(&args.port, patch).await;
+        Ok(tool_result(result, |()| {
+            json!(self.manager.available(&args.port))
+        }))
     }
 
     /// 向串口发送数据（只发不等回复），返回实际写入字节数。
@@ -656,33 +758,20 @@ impl Ser2Mcp {
         Parameters(args): Parameters<WriteArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let mode = args.mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_send_mode(&mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let newline = args
-            .newline
-            .unwrap_or_else(|| "none".into())
-            .to_ascii_lowercase();
-        if let Err(e) = parse_newline(&newline) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let data = match encode_send(&args.data, &mode) {
-            Ok(d) => apply_newline(d, &newline),
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        match self.manager.write(&args.port, &data).await {
-            Ok(written) => Ok(CallToolResult::structured(json!({
+        let payload = Payload::parse(&args.data, args.mode.as_deref(), args.newline.as_deref())?;
+        let data = payload.newline.append(payload.bytes);
+        let result = self.manager.write(&args.port, &data).await;
+        Ok(tool_result(result, |written| {
+            json!({
                 "written": written,
-                "mode": mode.to_ascii_lowercase(),
-                "newline": newline,
-            }))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+                "mode": payload.mode,
+                "newline": payload.newline,
+            })
+        }))
     }
 
     /// 估算 uart_send_file 的发送字节数与耗时（8N1：每字节 10 bit，未计片间
-    /// flush 开销，实际耗时通常略高于估算值）。无需打开串口，只读文件元数据。
+    /// flush 开销，实际耗时通常略高于估算值）。无需打开串口，打开文件验证可读性并获取长度。
     #[tool(
         description = "估算 uart_send_file 的传输字节数与耗时（path 必填；无需打开串口，baudrate 默认 115200）。典型流程：先 uart_send_estimate，再 uart_send_file。"
     )]
@@ -690,38 +779,18 @@ impl Ser2Mcp {
         &self,
         Parameters(args): Parameters<SendEstimateArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let mode = match sendfile::SendMode::parse(args.mode.as_deref().unwrap_or("text")) {
-            Ok(m) => m,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        let chunk_size = match args.chunk_size {
-            None => sendfile::DEFAULT_CHUNK_SIZE,
-            Some(0) => return Err(McpError::invalid_params("chunk_size 必须 ≥ 1", None)),
-            Some(v) => {
-                validate_chunk_size(v)?;
-                v
-            }
-        };
-        let gap_ms = args.gap_ms.unwrap_or(0);
-        if gap_ms > manager::MAX_SEND_GAP_MS {
-            return Err(McpError::invalid_params(
-                format!(
-                    "gap_ms 超出上限 {}ms（发送期间其它需要 I/O 锁的工具调用会排队）",
-                    manager::MAX_SEND_GAP_MS
-                ),
-                None,
-            ));
-        }
+        let options = FileOptions::parse(args.mode.as_deref(), args.chunk_size, args.gap_ms)?;
         let baudrate = args.baudrate.unwrap_or(manager::DEFAULT_BAUDRATE);
         if baudrate == 0 {
-            return Err(McpError::invalid_params("baudrate 必须 ≥ 1", None));
+            return Err(invalid_params("baudrate 必须 ≥ 1"));
         }
-        let size = match send_file_meta(&args.path) {
-            Ok(s) => s,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
+        let (_, size) = open_send_file(&args.path)?;
         Ok(CallToolResult::structured(json!(sendfile::estimate(
-            mode, size, chunk_size, gap_ms, baudrate
+            options.mode,
+            size,
+            options.chunk_size,
+            options.gap_ms,
+            baudrate
         ))))
     }
 
@@ -738,62 +807,30 @@ impl Ser2Mcp {
     async fn uart_send_file(
         &self,
         Parameters(args): Parameters<SendFileArgs>,
-        ct: CancellationToken,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let mode = match sendfile::SendMode::parse(args.mode.as_deref().unwrap_or("text")) {
-            Ok(m) => m,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        let chunk_size = match args.chunk_size {
-            None => sendfile::DEFAULT_CHUNK_SIZE,
-            Some(0) => return Err(McpError::invalid_params("chunk_size 必须 ≥ 1", None)),
-            Some(v) => {
-                validate_chunk_size(v)?;
-                v
-            }
-        };
-        let gap_ms = args.gap_ms.unwrap_or(0);
-        if gap_ms > manager::MAX_SEND_GAP_MS {
-            return Err(McpError::invalid_params(
-                format!(
-                    "gap_ms 超出上限 {}ms（发送期间其它需要 I/O 锁的工具调用会排队）",
-                    manager::MAX_SEND_GAP_MS
-                ),
-                None,
+        let options = FileOptions::parse(args.mode.as_deref(), args.chunk_size, args.gap_ms)?;
+        if args.max_duration_ms == Some(0) {
+            return Err(invalid_params(
+                "max_duration_ms 必须 >= 1；不需要时限时请省略该参数",
             ));
         }
-        let max_duration_ms = match args.max_duration_ms {
-            Some(0) => {
-                return Err(McpError::invalid_params(
-                    "max_duration_ms 必须 >= 1；不需要时限时请省略该参数",
-                    None,
-                ));
-            }
-            value => value,
-        };
-        let total = match send_file_meta(&args.path) {
-            Ok(s) => s,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        let file = match std::fs::File::open(&args.path) {
-            Ok(f) => f,
-            Err(e) => return Err(McpError::invalid_params(format!("打开文件失败: {e}"), None)),
-        };
-        let chunks = sendfile::ChunkIter::new(file, mode, chunk_size);
-        match self
+        let (file, total_bytes) = open_send_file(&args.path)?;
+        let chunks = sendfile::ChunkIter::new(file, options.mode, options.chunk_size);
+        let result = self
             .manager
             .send_file(
                 &args.port,
                 chunks,
-                total,
-                gap_ms,
-                max_duration_ms,
-                Some(&ct),
+                total_bytes,
+                options.gap_ms,
+                args.max_duration_ms,
+                Some(&cancel_token),
             )
-            .await
-        {
-            Ok(outcome) => Ok(CallToolResult::structured(json!({
+            .await;
+        Ok(tool_result(result, |outcome| {
+            json!({
                 "reason": outcome.reason,
                 "raw_bytes": outcome.raw_bytes,
                 "sent_bytes": outcome.sent_bytes,
@@ -802,13 +839,12 @@ impl Ser2Mcp {
                 "overflow_delta": outcome.overflow_delta,
                 "overflow_total": outcome.overflow_total,
                 "device_error": outcome.device_error,
-                "mode": mode.as_str(),
-                "chunk_size": chunk_size,
-                "gap_ms": gap_ms,
-                "max_duration_ms": max_duration_ms,
-            }))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+                "mode": options.mode.as_str(),
+                "chunk_size": options.chunk_size,
+                "gap_ms": options.gap_ms,
+                "max_duration_ms": args.max_duration_ms,
+            })
+        }))
     }
 
     /// 请求中止当前 uart_send_file 传输（无传输时为 no-op）。适用于宿主允许并发，
@@ -822,13 +858,15 @@ impl Ser2Mcp {
         Parameters(args): Parameters<SendCancelArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        match self.manager.cancel_send(&args.port) {
-            Ok(snap) => Ok(CallToolResult::structured(json!({
-                "cancelled": snap.active,
-                "send": snap,
-            }))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+        Ok(tool_result(
+            self.manager.cancel_send(&args.port),
+            |snapshot| {
+                json!({
+                    "cancelled": snapshot.active,
+                    "send": snapshot,
+                })
+            },
+        ))
     }
 
     /// 拉取串口上行缓冲：空闲判定（收到最后一个字节后持续 idle_ms 无新数据
@@ -843,35 +881,22 @@ impl Ser2Mcp {
         Parameters(args): Parameters<ReadArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let idle_ms = args.idle_ms.unwrap_or(DEFAULT_IDLE_MS);
-        let max_bytes = args.max_bytes.unwrap_or(DEFAULT_MAX_BYTES).max(1);
-        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        validate_read_timeout(timeout_ms)?;
-        let mode = args.read_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_recv_mode(&mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        match self
+        let options = ReadOptions::parse(
+            args.idle_ms,
+            args.max_bytes,
+            args.timeout_ms,
+            args.read_mode.as_deref(),
+        )?;
+        let result = self
             .manager
-            .read(&args.port, idle_ms, max_bytes, timeout_ms)
-            .await
-        {
-            Ok(outcome) => {
-                let (data, used_mode) = encode_recv(&outcome.data, &mode);
-                Ok(CallToolResult::structured(json!({
-                    "data": data,
-                    "bytes": outcome.data.len(),
-                    "mode": used_mode,
-                    "reason": read_reason_str(outcome.reason),
-                    "overflow_delta": outcome.overflow_delta,
-                    "overflow_total": outcome.overflow_total,
-                    "buffered_bytes": outcome.buffered,
-                    "pending": outcome.buffered > 0,
-                    "new_data_observed": outcome.new_data_observed,
-                })))
-            }
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+            .read(
+                &args.port,
+                options.idle_ms,
+                options.max_bytes,
+                options.timeout_ms,
+            )
+            .await;
+        Ok(tool_result(result, |outcome| options.result(outcome)))
     }
 
     /// 一步完成"发送 + 读取"：先写数据，再按 uart_read 的语义拉取回复；写入与读取
@@ -886,52 +911,30 @@ impl Ser2Mcp {
         Parameters(args): Parameters<ExchangeArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let mode = args.mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_send_mode(&mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let newline = args
-            .newline
-            .unwrap_or_else(|| "none".into())
-            .to_ascii_lowercase();
-        if let Err(e) = parse_newline(&newline) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let data = match encode_send(&args.data, &mode) {
-            Ok(d) => apply_newline(d, &newline),
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        let idle_ms = args.idle_ms.unwrap_or(DEFAULT_IDLE_MS);
-        let max_bytes = args.max_bytes.unwrap_or(DEFAULT_MAX_BYTES).max(1);
-        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        validate_read_timeout(timeout_ms)?;
-        let read_mode = args.read_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_recv_mode(&read_mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        match self
+        let payload = Payload::parse(&args.data, args.mode.as_deref(), args.newline.as_deref())?;
+        let data = payload.newline.append(payload.bytes);
+        let options = ReadOptions::parse(
+            args.idle_ms,
+            args.max_bytes,
+            args.timeout_ms,
+            args.read_mode.as_deref(),
+        )?;
+        let result = self
             .manager
-            .exchange(&args.port, &data, idle_ms, max_bytes, timeout_ms)
-            .await
-        {
-            Ok((written, outcome)) => {
-                let (resp, used_mode) = encode_recv(&outcome.data, &read_mode);
-                Ok(CallToolResult::structured(json!({
-                    "written": written,
-                    "data": resp,
-                    "bytes": outcome.data.len(),
-                    "mode": used_mode,
-                    "newline": newline,
-                    "reason": read_reason_str(outcome.reason),
-                    "overflow_delta": outcome.overflow_delta,
-                    "overflow_total": outcome.overflow_total,
-                    "buffered_bytes": outcome.buffered,
-                    "pending": outcome.buffered > 0,
-                    "new_data_observed": outcome.new_data_observed,
-                })))
-            }
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+            .exchange(
+                &args.port,
+                &data,
+                options.idle_ms,
+                options.max_bytes,
+                options.timeout_ms,
+            )
+            .await;
+        Ok(tool_result(result, |(written, outcome)| {
+            let mut response = options.result(outcome);
+            response["written"] = json!(written);
+            response["newline"] = json!(payload.newline);
+            response
+        }))
     }
 
     /// 等待串口输出中出现指定 pattern（内容匹配，替代 AI 侧 sleep+盲发 的时序编排）。
@@ -950,83 +953,32 @@ impl Ser2Mcp {
         Parameters(args): Parameters<ExpectArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let pattern_mode = args.pattern_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_send_mode(&pattern_mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let pattern = match encode_send(&args.pattern, &pattern_mode) {
-            Ok(p) => p,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        validate_pattern_size(&pattern)?;
-        if pattern.is_empty() {
-            return Err(McpError::invalid_params("pattern 不能为空", None));
-        }
-        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms > manager::MAX_EXPECT_TIMEOUT_MS {
-            return Err(McpError::invalid_params(
-                format!(
-                    "timeout_ms 超出上限 {}ms（expect 期间其它需要 I/O 锁的工具调用会排队）",
-                    manager::MAX_EXPECT_TIMEOUT_MS
-                ),
-                None,
-            ));
-        }
-        let consume = args.consume.unwrap_or(true);
-        let match_scope = match parse_match_scope(args.match_scope.as_deref().unwrap_or("buffer")) {
-            Ok(scope) => scope,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        let ignore_ansi = args.ignore_ansi.unwrap_or(false);
-        let read_mode = args.read_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_recv_mode(&read_mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let newline = args
-            .newline
-            .unwrap_or_else(|| "none".into())
-            .to_ascii_lowercase();
-        if let Err(e) = parse_newline(&newline) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let send = match args.data {
-            Some(d) => {
-                let mode = args.mode.unwrap_or_else(|| "hex".into());
-                if let Err(e) = parse_send_mode(&mode) {
-                    return Err(McpError::invalid_params(e, None));
-                }
-                match encode_send(&d, &mode) {
-                    Ok(bytes) => Some(apply_newline(bytes, &newline)),
-                    Err(e) => return Err(McpError::invalid_params(e, None)),
-                }
-            }
-            None => None,
-        };
-        match self
+        let pattern = parse_pattern(&args.pattern, args.pattern_mode.as_deref())?;
+        let options = expect_options(
+            args.timeout_ms,
+            args.consume,
+            args.match_scope.as_deref(),
+            args.ignore_ansi,
+        )?;
+        let read_mode = ReadMode::parse(args.read_mode.as_deref())?;
+        let newline = Newline::parse(args.newline.as_deref())?;
+        // 仅当用户提供 data 时，mode 才参与校验。
+        let send = args
+            .data
+            .as_deref()
+            .map(|data| {
+                InputMode::parse(args.mode.as_deref())?
+                    .bytes(data)
+                    .map(|bytes| newline.append(bytes))
+            })
+            .transpose()?;
+        let result = self
             .manager
-            .expect(
-                &args.port,
-                send.as_deref(),
-                &pattern,
-                manager::ExpectOptions {
-                    timeout_ms,
-                    consume,
-                    match_scope,
-                    ignore_ansi,
-                },
-            )
-            .await
-        {
-            Ok(outcome) => Ok(expect_result(
-                outcome,
-                &args.pattern,
-                &read_mode,
-                &newline,
-                match_scope,
-                ignore_ansi,
-            )),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+            .expect(&args.port, send.as_deref(), &pattern, options)
+            .await;
+        Ok(tool_result(result, |outcome| {
+            expect_result(outcome, &args.pattern, read_mode, newline, options)
+        }))
     }
 
     /// 等待串口输出中出现指定 pattern，命中后在同一临界区内**立即**发送 `reply`
@@ -1042,82 +994,30 @@ impl Ser2Mcp {
         Parameters(args): Parameters<ExpectSendArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let pattern_mode = args.pattern_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_send_mode(&pattern_mode) {
-            return Err(McpError::invalid_params(e, None));
+        let pattern = parse_pattern(&args.pattern, args.pattern_mode.as_deref())?;
+        let reply = Payload::parse(
+            &args.reply,
+            args.reply_mode.as_deref(),
+            args.newline.as_deref(),
+        )?;
+        if reply.bytes.is_empty() {
+            return Err(invalid_params("reply 不能为空"));
         }
-        let pattern = match encode_send(&args.pattern, &pattern_mode) {
-            Ok(p) => p,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        if pattern.is_empty() {
-            return Err(McpError::invalid_params("pattern 不能为空", None));
-        }
-        validate_pattern_size(&pattern)?;
-        let reply_mode = args.reply_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_send_mode(&reply_mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let newline = args
-            .newline
-            .unwrap_or_else(|| "none".into())
-            .to_ascii_lowercase();
-        if let Err(e) = parse_newline(&newline) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        let reply = match encode_send(&args.reply, &reply_mode) {
-            Ok(r) => r,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        if reply.is_empty() {
-            return Err(McpError::invalid_params("reply 不能为空", None));
-        }
-        let reply = apply_newline(reply, &newline);
-        let timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms > manager::MAX_EXPECT_TIMEOUT_MS {
-            return Err(McpError::invalid_params(
-                format!(
-                    "timeout_ms 超出上限 {}ms（expect 期间其它需要 I/O 锁的工具调用会排队）",
-                    manager::MAX_EXPECT_TIMEOUT_MS
-                ),
-                None,
-            ));
-        }
-        let consume = args.consume.unwrap_or(true);
-        let match_scope = match parse_match_scope(args.match_scope.as_deref().unwrap_or("buffer")) {
-            Ok(scope) => scope,
-            Err(e) => return Err(McpError::invalid_params(e, None)),
-        };
-        let ignore_ansi = args.ignore_ansi.unwrap_or(false);
-        let read_mode = args.read_mode.unwrap_or_else(|| "hex".into());
-        if let Err(e) = parse_recv_mode(&read_mode) {
-            return Err(McpError::invalid_params(e, None));
-        }
-        match self
+        let data = reply.newline.append(reply.bytes);
+        let options = expect_options(
+            args.timeout_ms,
+            args.consume,
+            args.match_scope.as_deref(),
+            args.ignore_ansi,
+        )?;
+        let read_mode = ReadMode::parse(args.read_mode.as_deref())?;
+        let result = self
             .manager
-            .expect_send(
-                &args.port,
-                &pattern,
-                &reply,
-                manager::ExpectOptions {
-                    timeout_ms,
-                    consume,
-                    match_scope,
-                    ignore_ansi,
-                },
-            )
-            .await
-        {
-            Ok(outcome) => Ok(expect_result(
-                outcome,
-                &args.pattern,
-                &read_mode,
-                &newline,
-                match_scope,
-                ignore_ansi,
-            )),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+            .expect_send(&args.port, &pattern, &data, options)
+            .await;
+        Ok(tool_result(result, |outcome| {
+            expect_result(outcome, &args.pattern, read_mode, reply.newline, options)
+        }))
     }
 
     /// 查询串口状态：是否打开、当前配置、缓冲未读字节数、累计溢出字节数、
@@ -1142,10 +1042,10 @@ impl Ser2Mcp {
         Parameters(args): Parameters<ClearArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        match self.manager.clear(&args.port) {
-            Ok(cleared) => Ok(CallToolResult::structured(json!({ "cleared": cleared }))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+        Ok(tool_result(
+            self.manager.clear(&args.port),
+            |cleared| json!({ "cleared": cleared }),
+        ))
     }
 
     /// 关闭串口：若目标端口正在发送文件，先请求取消并等待发送退出（最长 30 秒），
@@ -1158,10 +1058,8 @@ impl Ser2Mcp {
         Parameters(args): Parameters<CloseArgs>,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        match self.manager.close(&args.port).await {
-            Ok(()) => Ok(CallToolResult::structured(json!({ "closed": true }))),
-            Err(e) => Ok(CallToolResult::structured_error(json!({ "error": e }))),
-        }
+        let result = self.manager.close(&args.port).await;
+        Ok(tool_result(result, |()| json!({ "closed": true })))
     }
 }
 
@@ -1178,5 +1076,130 @@ impl ServerHandler for Ser2Mcp {
 impl Default for Ser2Mcp {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_distinguish_missing_configuration_from_open_defaults() {
+        let patch = port_patch(None, None, None, None, None, None).unwrap();
+        assert!(patch.baudrate.is_none() && patch.read_timeout_ms.is_none());
+        let config = patch.into_config(DEFAULT_BUFFER_SIZE);
+        assert_eq!((config.baudrate, config.read_timeout_ms), (115_200, 500));
+        assert_eq!(config.buffer_size, 1 << 20);
+
+        let read = ReadOptions::parse(None, None, None, None).unwrap();
+        assert_eq!(
+            (read.idle_ms, read.max_bytes, read.timeout_ms),
+            (300, 65_536, 5_000)
+        );
+        assert!(matches!(read.mode, ReadMode::Hex));
+        let options = expect_options(None, None, None, None).unwrap();
+        assert_eq!(options.match_scope, manager::MatchScope::Buffer);
+        assert!(options.consume && !options.ignore_ansi);
+        assert_eq!(options.timeout_ms, 5_000);
+        let file = FileOptions::parse(None, None, None).unwrap();
+        assert_eq!(
+            (file.mode, file.chunk_size, file.gap_ms),
+            (sendfile::SendMode::Text, 256, 0)
+        );
+    }
+
+    #[test]
+    fn read_result_preserves_fallback_mode_and_snapshot() {
+        let read = ReadOptions::parse(Some(0), Some(0), Some(0), Some("TeXt")).unwrap();
+        assert_eq!((read.idle_ms, read.max_bytes, read.timeout_ms), (0, 1, 0));
+        let outcome = manager::ReadOutcome {
+            data: vec![0xff, 0x41],
+            reason: ReadReason::MaxBytes,
+            overflow_delta: 2,
+            overflow_total: 9,
+            buffered: 3,
+            new_data_observed: false,
+        };
+        assert_eq!(
+            read.result(outcome),
+            json!({
+                "bytes": 2, "data": "FF 41", "mode": "hex (text 降级)",
+                "reason": "max_bytes", "overflow_delta": 2, "overflow_total": 9,
+                "buffered_bytes": 3, "pending": true, "new_data_observed": false,
+            })
+        );
+    }
+
+    #[test]
+    fn expect_result_preserves_raw_data_and_normalizes_labels() {
+        let options = expect_options(Some(0), None, Some("NEW"), Some(true)).unwrap();
+        let read_mode = ReadMode::parse(Some("TEXT-ESCAPED")).unwrap();
+        let newline = Newline::parse(Some("CrLf")).unwrap();
+        let outcome = manager::ExpectOutcome {
+            matched: true,
+            data: b"\x1b[31mOK".to_vec(),
+            written: 3,
+            reason: manager::ExpectReason::Matched,
+            overflow_delta: 0,
+            overflow_total: 2,
+            buffered: 0,
+        };
+        assert_eq!(
+            expect_result(outcome, "OK", read_mode, newline, options),
+            json!({
+                "matched": true, "pattern": "OK", "data": "\\x1B[31mOK", "bytes": 7,
+                "mode": "text-escaped", "newline": "crlf", "match_scope": "new",
+                "ignore_ansi": true, "written": 3, "reason": "matched",
+                "overflow_delta": 0, "overflow_total": 2, "buffered_bytes": 0, "pending": false,
+            })
+        );
+    }
+
+    #[test]
+    fn open_file_uses_metadata_from_readable_handle() {
+        use std::io::Read;
+        let (mut file, size) = open_send_file("Cargo.toml").unwrap();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(size, contents.len() as u64);
+        assert_eq!(contents.as_slice(), include_bytes!("../Cargo.toml"));
+        assert!(open_send_file(" ").is_err());
+        assert!(open_send_file(".").is_err());
+    }
+
+    #[tokio::test]
+    async fn validation_order_and_optional_expect_data() {
+        let server = Ser2Mcp::new();
+        let write = serde_json::from_value(json!({
+            "port": "mock", "data": "ZZ", "newline": "CR",
+        }))
+        .unwrap();
+        let error = server.uart_write(Parameters(write)).await.unwrap_err();
+        assert!(error.message.contains("newline"));
+
+        // 没有 data 时，mode 不决定任何写入。参数验证通过后应当收到端口未打开的工具错误。
+        let expect = serde_json::from_value(json!({
+            "port": "mock", "pattern": "41", "mode": "unused",
+        }))
+        .unwrap();
+        let result = server.uart_expect(Parameters(expect)).await.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            result.structured_content.unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("未打开")
+        );
+
+        // reply 的非空约束先于超时参数校验，并且行尾本身不能代替 reply。
+        let reply = serde_json::from_value(json!({
+            "port": "mock", "pattern": "41", "reply": "", "newline": "lf", "timeout_ms": 300_001,
+        }))
+        .unwrap();
+        let error = server
+            .uart_expect_send(Parameters(reply))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "reply 不能为空");
     }
 }

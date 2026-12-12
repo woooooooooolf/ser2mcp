@@ -31,6 +31,7 @@ mod tests;
 mod transfer;
 
 use crate::reader::ReaderThread;
+pub(crate) use session::PortConfigPatch;
 use transfer::SendState;
 
 type PortHandle = Arc<Mutex<Box<dyn SerialPort>>>;

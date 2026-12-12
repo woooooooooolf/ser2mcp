@@ -12,6 +12,19 @@ pub(crate) struct PortConfigPatch {
 }
 
 impl PortConfigPatch {
+    pub(crate) fn into_config(self, buffer_size: usize) -> PortConfig {
+        let defaults = PortConfig::default();
+        PortConfig {
+            baudrate: self.baudrate.unwrap_or(defaults.baudrate),
+            data_bits: self.data_bits.unwrap_or(defaults.data_bits),
+            parity: self.parity.unwrap_or(defaults.parity),
+            stop_bits: self.stop_bits.unwrap_or(defaults.stop_bits),
+            flow_control: self.flow_control.unwrap_or(defaults.flow_control),
+            read_timeout_ms: self.read_timeout_ms.unwrap_or(defaults.read_timeout_ms),
+            buffer_size,
+        }
+    }
+
     fn apply(self, port: &mut dyn SerialPort, config: &mut PortConfig) -> Result<(), String> {
         if let Some(v) = self.baudrate {
             port.set_baud_rate(v)
