@@ -5,12 +5,12 @@
 //! 缓冲有上限；写满后**覆盖最旧数据**（串口调试场景最新数据通常最重要），
 //! 并累计 `overflow_total` 计数，使数据缺口可被上层检测而非静默丢失。
 //!
-//! 并发模型：`RingBuf` 内部用 `std::sync::Mutex` 保护环形区（临界区极短），
+//! 并发模型：`RingBuf` 内部用 `std::sync::Mutex` 保护环形区，
 //! 写入后通过 `tokio::sync::Notify` 唤醒等待中的读取者。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -51,6 +51,29 @@ impl RingBuf {
         inner.take_all()
     }
 
+    /// 同一快照中的未读长度、写入版本与最近一次写入的间隔。
+    pub(crate) fn read_snapshot(&self) -> (usize, u64, Duration) {
+        let inner = self.inner.lock().unwrap();
+        (inner.len, inner.write_revision, inner.last_write.elapsed())
+    }
+
+    /// 只提交仍与读取条件相符的非空快照。长度能发现清空或消费，版本能发现
+    /// 相同长度下的覆盖及清空后重新写入。驱动查询无须占用缓冲锁。
+    pub(crate) fn take_if_unchanged(&self, len: usize, revision: u64) -> Option<(Vec<u8>, u64)> {
+        let mut inner = self.inner.lock().unwrap();
+        if len == 0 || inner.len != len || inner.write_revision != revision {
+            return None;
+        }
+        Some(inner.take_all())
+    }
+
+    /// 超时时即使缓冲为空也要取走快照，写入版本与返回的数据同时采集。
+    pub(crate) fn take_all_with_revision(&self) -> (Vec<u8>, u64, u64) {
+        let mut inner = self.inner.lock().unwrap();
+        let (data, overflow) = inner.take_all();
+        (data, overflow, inner.write_revision)
+    }
+
     /// 当前未读字节数与累计溢出字节数。
     pub fn stats(&self) -> (usize, u64) {
         let inner = self.inner.lock().unwrap();
@@ -81,12 +104,10 @@ impl RingBuf {
     /// （读线程单次 `read()` 可能只搬入几个字节）也能命中；环形 wrap 由内部展开处理。
     /// 空 pattern 定义为命中在偏移 0（调用方应先行拦截空模式）。
     ///
-    /// 生产路径使用原子的 [`Self::find_and_take`]（查找与消费在同一临界区内）；
+    /// 生产路径在同一临界区内完成查找与消费；
     /// 本方法为独立的只读查找 API，供测试与组合使用。
-    #[allow(dead_code)]
     pub fn find(&self, pattern: &[u8]) -> Option<usize> {
-        let inner = self.inner.lock().unwrap();
-        find_in(&inner, pattern)
+        self.find_and_take(pattern, false).0
     }
 
     /// 在未读区中查找 pattern；命中且 `consume=true` 时在同一临界区内原子取走
@@ -106,16 +127,8 @@ impl RingBuf {
         consume: bool,
         min_position: Option<u64>,
     ) -> (Option<usize>, Vec<u8>, u64) {
-        let mut inner = self.inner.lock().unwrap();
-        let pos = match min_position {
-            Some(position) => find_in_from(&inner, pattern, position),
-            None => find_in(&inner, pattern),
-        };
-        let out = match pos {
-            Some(p) if consume => take_prefix_inner(&mut inner, p + pattern.len()),
-            _ => Vec::new(),
-        };
-        (pos, out, inner.overflow_total)
+        let mut prepared = PreparedPattern::new(pattern, false, min_position);
+        self.find_and_take_prepared(&mut prepared, consume)
     }
 
     /// 忽略缓冲中的 ANSI 转义/控制序列后查找可见字节 pattern。
@@ -130,18 +143,54 @@ impl RingBuf {
         consume: bool,
         min_position: Option<u64>,
     ) -> (Option<usize>, Vec<u8>, u64) {
+        let mut prepared = PreparedPattern::new(pattern, true, min_position);
+        self.find_and_take_prepared(&mut prepared, consume)
+    }
+
+    /// 同一轮 expect 的多次查找共用 KMP 前缀表，命中与消费仍在同一临界区。
+    pub(crate) fn find_and_take_prepared<'a>(
+        &'a self,
+        prepared: &mut PreparedPattern<'a>,
+        consume: bool,
+    ) -> (Option<usize>, Vec<u8>, u64) {
+        self.find_and_take_before(prepared, consume, None)
+    }
+
+    /// 截止时间在缓冲锁内检查。即使等待锁或查找期间到期，也不能消费数据或触发回复。
+    pub(crate) fn find_and_take_before<'a>(
+        &'a self,
+        prepared: &mut PreparedPattern<'a>,
+        consume: bool,
+        deadline: Option<Instant>,
+    ) -> (Option<usize>, Vec<u8>, u64) {
         let mut inner = self.inner.lock().unwrap();
-        let start_offset = min_position.map_or(0, |position| {
-            let buffer_start = inner.write_position.saturating_sub(inner.len as u64);
-            position.saturating_sub(buffer_start).min(inner.len as u64) as usize
+        let expired = || deadline.is_some_and(|limit| Instant::now() >= limit);
+        if expired() {
+            return (None, Vec::new(), inner.overflow_total);
+        }
+        // 清空和消费会使长度减小，写入（包括满缓冲覆盖）一定推进版本。
+        // 不同缓冲可能有相同的长度和版本，缓存只对上次检查的缓冲有效。
+        let unchanged = prepared.last_miss.is_some_and(|(buffer, len, revision)| {
+            std::ptr::eq(self, buffer) && inner.len == len && inner.write_revision == revision
         });
-        let matched = find_ignoring_ansi_from_offset(&inner, pattern, start_offset);
-        let pos = matched.map(|(start, _)| start);
-        let out = match matched {
-            Some((_, end)) if consume => take_prefix_inner(&mut inner, end),
-            _ => Vec::new(),
+        if unchanged {
+            return (None, Vec::new(), inner.overflow_total);
+        }
+
+        let Some((start, end)) = prepared.search(&inner) else {
+            prepared.last_miss = Some((self, inner.len, inner.write_revision));
+            return (None, Vec::new(), inner.overflow_total);
         };
-        (pos, out, inner.overflow_total)
+        prepared.last_miss = None;
+        if expired() {
+            return (None, Vec::new(), inner.overflow_total);
+        }
+        let data = if consume {
+            inner.take_prefix(end)
+        } else {
+            Vec::new()
+        };
+        (Some(start), data, inner.overflow_total)
     }
 
     /// 取走未读区前 n 字节（超出当前未读长度时取走全部），返回数据与**累计**溢出字节数。
@@ -149,18 +198,22 @@ impl RingBuf {
     /// 供 `uart_expect` 的 `consume=true` 语义使用：命中后取走"截至 pattern 结尾"的内容，
     /// pattern 之后的字节保留在缓冲中，后续 `uart_read` 仍可取走。
     ///
-    /// 生产路径使用原子的 [`Self::find_and_take`]；本方法为独立的消费 API，供测试与组合使用。
-    #[allow(dead_code)]
+    /// 本方法为独立的消费 API，供测试与组合使用。
     pub fn take_prefix(&self, n: usize) -> (Vec<u8>, u64) {
         let mut inner = self.inner.lock().unwrap();
-        let out = take_prefix_inner(&mut inner, n);
+        let out = inner.take_prefix(n);
         (out, inner.overflow_total)
     }
 
     /// 清空未读数据（溢出计数保留）。
     pub fn clear(&self) {
+        self.clear_counted();
+    }
+
+    /// 在同一次加锁下清空并返回实际丢弃的字节数。
+    pub(crate) fn clear_counted(&self) -> usize {
         let mut inner = self.inner.lock().unwrap();
-        inner.clear();
+        std::mem::take(&mut inner.len)
     }
 
     /// 等待下一次写入（或超时由调用方负责）。
@@ -169,9 +222,8 @@ impl RingBuf {
     }
 
     /// 距最近一次写入经过的时间（用于空闲判定）。
-    pub fn last_write_age(&self) -> std::time::Duration {
-        let inner = self.inner.lock().unwrap();
-        inner.last_write.elapsed()
+    pub fn last_write_age(&self) -> Duration {
+        self.read_snapshot().2
     }
 }
 
@@ -219,22 +271,11 @@ impl RingBuffer {
             return;
         }
         let n = data.len();
-        if n > self.capacity {
-            // 单次写入超过容量：只能保留最后 capacity 字节，其余全部溢出。
-            let data = &data[n - self.capacity..];
-            self.overflow_total += (n - self.capacity) as u64;
-            self.len = 0;
-            self.write_at_head(data);
-        } else {
-            // 需要腾出的最旧字节数（仅当总量超出容量时）
-            let total = self.len + n;
-            if total > self.capacity {
-                let need_drop = total - self.capacity;
-                self.overflow_total += need_drop as u64;
-                self.len -= need_drop;
-            }
-            self.write_at_head(data);
-        }
+        // 原未读数 + 本次写入数 = 保留数 + 被覆盖数。大块写入时旧未读区会全部被覆盖。
+        let dropped = (self.len + n).saturating_sub(self.capacity);
+        self.overflow_total += dropped as u64;
+        self.len = self.len.saturating_sub(dropped);
+        self.write_at_head(&data[n.saturating_sub(self.capacity)..]);
         self.last_write = Instant::now();
         self.write_revision = self.write_revision.wrapping_add(1);
         // u64 足以覆盖任何现实串口寿命；饱和可避免理论上的整数回绕把新数据
@@ -255,94 +296,155 @@ impl RingBuffer {
     }
 
     fn take_all(&mut self) -> (Vec<u8>, u64) {
-        let out = if self.len == 0 {
-            Vec::new()
+        (self.take_prefix(self.len), self.overflow_total)
+    }
+
+    fn take_prefix(&mut self, n: usize) -> Vec<u8> {
+        let n = n.min(self.len);
+        if n == 0 {
+            return Vec::new();
+        }
+        let tail = self.tail();
+        let first = (self.capacity - tail).min(n);
+        let mut out = Vec::with_capacity(n);
+        out.extend_from_slice(&self.data[tail..tail + first]);
+        if first < n {
+            out.extend_from_slice(&self.data[..n - first]);
+        }
+        self.len -= n;
+        out
+    }
+}
+
+/// 单次 expect 的搜索状态。模式和水位固定，未命中时记住同一缓冲的状态。
+pub(crate) struct PreparedPattern<'a> {
+    pattern: &'a [u8],
+    prefix: Vec<usize>,
+    ignore_ansi: bool,
+    min_position: Option<u64>,
+    last_miss: Option<(&'a RingBuf, usize, u64)>,
+    visible_positions: VecDeque<usize>,
+}
+
+impl<'a> PreparedPattern<'a> {
+    pub(crate) fn new(pattern: &'a [u8], ignore_ansi: bool, min_position: Option<u64>) -> Self {
+        // 公开的 RingBuf API 也可能直接收到超长模式，不为它分配前缀表。
+        let len = if pattern.len() <= MAX_PATTERN_SIZE {
+            pattern.len()
         } else {
-            let tail = self.tail();
-            let first = (self.capacity - tail).min(self.len);
-            let mut out = Vec::with_capacity(self.len);
-            out.extend_from_slice(&self.data[tail..tail + first]);
-            if first < self.len {
-                out.extend_from_slice(&self.data[..self.len - first]);
-            }
-            out
+            0
         };
-        self.len = 0;
-        (out, self.overflow_total)
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-}
-
-/// 在环形缓冲未读区中查找 pattern 首次出现的位置（相对未读区起点的偏移）。
-/// 空 pattern 返回 `Some(0)`；未命中返回 `None`。调用方需已持有锁。
-fn find_in(inner: &RingBuffer, pattern: &[u8]) -> Option<usize> {
-    find_in_from_offset(inner, pattern, 0)
-}
-
-/// 从单调写入位置 `min_position` 开始查找。pattern 的首字节必须位于水位之后，
-/// 因而不会把历史尾部与新数据头部拼接成一次命中。
-fn find_in_from(inner: &RingBuffer, pattern: &[u8], min_position: u64) -> Option<usize> {
-    let buffer_start = inner.write_position.saturating_sub(inner.len as u64);
-    let start_offset = min_position
-        .saturating_sub(buffer_start)
-        .min(inner.len as u64) as usize;
-    find_in_from_offset(inner, pattern, start_offset)
-}
-
-/// 在环形缓冲的逻辑未读区中，从 `start_offset` 开始执行 KMP 查找。
-fn find_in_from_offset(inner: &RingBuffer, pattern: &[u8], start_offset: usize) -> Option<usize> {
-    let start_offset = start_offset.min(inner.len);
-    if pattern.is_empty() {
-        return Some(start_offset);
-    }
-    if pattern.len() > MAX_PATTERN_SIZE || pattern.len() > inner.len.saturating_sub(start_offset) {
-        return None;
-    }
-    let tail = inner.tail();
-    let first = (inner.capacity - tail).min(inner.len);
-    let (seg1, seg2) = (
-        &inner.data[tail..tail + first],
-        &inner.data[..inner.len - first],
-    );
-    let m = pattern.len();
-
-    // KMP 前缀表使跨环形缓冲边界的搜索保持 O(n + m)，避免重复比较退化。
-    let mut prefix = vec![0usize; m];
-    let mut prefix_len = 0;
-    for i in 1..m {
-        while prefix_len > 0 && pattern[i] != pattern[prefix_len] {
-            prefix_len = prefix[prefix_len - 1];
+        let mut prefix = vec![0; len];
+        let mut matched = 0;
+        for i in 1..len {
+            while matched > 0 && pattern[i] != pattern[matched] {
+                matched = prefix[matched - 1];
+            }
+            if pattern[i] == pattern[matched] {
+                matched += 1;
+            }
+            prefix[i] = matched;
         }
-        if pattern[i] == pattern[prefix_len] {
-            prefix_len += 1;
+
+        Self {
+            pattern,
+            prefix,
+            ignore_ansi,
+            min_position,
+            last_miss: None,
+            visible_positions: VecDeque::with_capacity(if ignore_ansi { len } else { 0 }),
         }
-        prefix[i] = prefix_len;
     }
 
-    let byte_at = |idx: usize| {
-        if idx < first {
-            seg1[idx]
-        } else {
-            seg2[idx - first]
+    /// 返回原始字节在当前未读区中的半开区间。
+    fn search(&mut self, inner: &RingBuffer) -> Option<(usize, usize)> {
+        let buffer_start = inner.write_position.saturating_sub(inner.len as u64);
+        let start = self.min_position.map_or(0, |position| {
+            position.saturating_sub(buffer_start).min(inner.len as u64) as usize
+        });
+        let len = self.pattern.len();
+        if len == 0 {
+            return Some((start, start));
         }
-    };
-    let mut matched = 0;
-    for pos in start_offset..inner.len {
-        let byte = byte_at(pos);
-        while matched > 0 && byte != pattern[matched] {
-            matched = prefix[matched - 1];
+        if len > MAX_PATTERN_SIZE || len > inner.len - start {
+            return None;
         }
-        if byte == pattern[matched] {
-            matched += 1;
-            if matched == m {
-                return Some(pos + 1 - m);
+
+        let tail = inner.tail();
+        let first = (inner.capacity - tail).min(inner.len);
+        let byte_at = |index: usize| {
+            if index < first {
+                inner.data[tail + index]
+            } else {
+                inner.data[index - first]
+            }
+        };
+        let mut matched = 0;
+        if !self.ignore_ansi {
+            for pos in start..inner.len {
+                if self.advance(&mut matched, byte_at(pos)) {
+                    return Some((pos + 1 - len, pos + 1));
+                }
+            }
+            return None;
+        }
+
+        // ANSI 从未读区起点解析，水位可能位于跨块控制序列或 UTF-8 字符内部。
+        let mut state = AnsiState::Ground;
+        let mut utf8_end = 0;
+        self.visible_positions.clear();
+        for pos in 0..inner.len {
+            let byte = byte_at(pos);
+            let visible = if pos < utf8_end {
+                // 合法字符的续字节不可当作独立 C1，也不能提前结束 OSC/DCS。
+                matches!(state, AnsiState::Ground)
+            } else {
+                if (0xc2..=0xf4).contains(&byte) {
+                    utf8_end = pos + utf8_width(byte, pos, inner.len, byte_at);
+                }
+                state.visible(byte)
+            };
+            if !visible || pos < start {
+                continue;
+            }
+            if self.visible_positions.len() == len {
+                self.visible_positions.pop_front();
+            }
+            self.visible_positions.push_back(pos);
+            if self.advance(&mut matched, byte) {
+                return Some((self.visible_positions[0], pos + 1));
             }
         }
+        None
     }
-    None
+
+    /// KMP 仅处理参与比较的字节。调用方负责映射回原始位置。
+    fn advance(&self, matched: &mut usize, byte: u8) -> bool {
+        while *matched > 0 && byte != self.pattern[*matched] {
+            *matched = self.prefix[*matched - 1];
+        }
+        if byte == self.pattern[*matched] {
+            *matched += 1;
+        }
+        *matched == self.pattern.len()
+    }
+}
+
+/// 只对可能的多字节首字节调用。跨环形边界最多复制 4 字节，拒绝截断和非法编码。
+fn utf8_width(first: u8, pos: usize, len: usize, byte_at: impl Fn(usize) -> u8) -> usize {
+    let width = first.leading_ones() as usize;
+    if pos + width > len {
+        return 0;
+    }
+    let mut bytes = [first; 4];
+    for (offset, byte) in bytes[1..width].iter_mut().enumerate() {
+        *byte = byte_at(pos + 1 + offset);
+    }
+    if std::str::from_utf8(&bytes[..width]).is_ok() {
+        width
+    } else {
+        0
+    }
 }
 
 /// ANSI 匹配扫描状态。这里处理终端常见的 CSI、OSC 及由 ST 结束的字符串类
@@ -359,173 +461,58 @@ enum AnsiState {
     StStringEscape,
 }
 
-/// 忽略 ANSI 序列后执行 KMP 查找，返回原始缓冲中的 `(起点, 终点开区间)`。
-/// 扫描从缓冲起点开始，以便 `start_offset` 落在跨水位 ANSI 序列中时仍能正确
-/// 识别状态；只有原始位置不早于水位的可见字节才参与 pattern 匹配。
-fn find_ignoring_ansi_from_offset(
-    inner: &RingBuffer,
-    pattern: &[u8],
-    start_offset: usize,
-) -> Option<(usize, usize)> {
-    let start_offset = start_offset.min(inner.len);
-    if pattern.is_empty() {
-        return Some((start_offset, start_offset));
-    }
-    if pattern.len() > MAX_PATTERN_SIZE {
-        return None;
-    }
+impl AnsiState {
+    /// 推进 ANSI 状态，返回该字节是否参与可见文本匹配。
+    fn visible(&mut self, byte: u8) -> bool {
+        use AnsiState::*;
+        *self = match (*self, byte) {
+            (Ground, 0x1b) => Escape,
+            (Ground, 0x9b) => Csi,
+            (Ground, 0x9d) => Osc,
+            (Ground, 0x90 | 0x98 | 0x9e | 0x9f) => StString,
+            (Ground, 0x80..=0x9f) => Ground,
+            (Ground, _) => return true,
 
-    let tail = inner.tail();
-    let first = (inner.capacity - tail).min(inner.len);
-    let (seg1, seg2) = (
-        &inner.data[tail..tail + first],
-        &inner.data[..inner.len - first],
-    );
-    let byte_at = |idx: usize| {
-        if idx < first {
-            seg1[idx]
-        } else {
-            seg2[idx - first]
-        }
-    };
+            (Escape, b'[') => Csi,
+            (Escape, b']') => Osc,
+            (Escape, b'P' | b'X' | b'^' | b'_') => StString,
+            (Escape | EscapeIntermediate | Csi, 0x1b) => Escape,
+            (Escape, 0x20..=0x2f) => EscapeIntermediate,
+            (Escape, _) => Ground,
+            (EscapeIntermediate, 0x30..=0x7e) => Ground,
+            (EscapeIntermediate, _) => EscapeIntermediate,
+            (Csi, 0x40..=0x7e) => Ground,
+            (Csi, _) => Csi,
 
-    let m = pattern.len();
-    let mut prefix = vec![0usize; m];
-    let mut prefix_len = 0;
-    for i in 1..m {
-        while prefix_len > 0 && pattern[i] != pattern[prefix_len] {
-            prefix_len = prefix[prefix_len - 1];
-        }
-        if pattern[i] == pattern[prefix_len] {
-            prefix_len += 1;
-        }
-        prefix[i] = prefix_len;
-    }
-
-    let mut state = AnsiState::Ground;
-    let mut matched = 0usize;
-    let mut recent_positions = VecDeque::with_capacity(m);
-    for pos in 0..inner.len {
-        let byte = byte_at(pos);
-        let visible = match state {
-            AnsiState::Ground => match byte {
-                0x1B => {
-                    state = AnsiState::Escape;
-                    None
-                }
-                0x9B => {
-                    state = AnsiState::Csi;
-                    None
-                }
-                0x9D => {
-                    state = AnsiState::Osc;
-                    None
-                }
-                0x90 | 0x98 | 0x9E | 0x9F => {
-                    state = AnsiState::StString;
-                    None
-                }
-                0x80..=0x9F => None,
-                _ => Some(byte),
-            },
-            AnsiState::Escape => {
-                state = match byte {
-                    b'[' => AnsiState::Csi,
-                    b']' => AnsiState::Osc,
-                    b'P' | b'X' | b'^' | b'_' => AnsiState::StString,
-                    0x1B => AnsiState::Escape,
-                    0x20..=0x2F => AnsiState::EscapeIntermediate,
-                    _ => AnsiState::Ground,
-                };
-                None
-            }
-            AnsiState::EscapeIntermediate => {
-                state = match byte {
-                    0x1B => AnsiState::Escape,
-                    0x30..=0x7E => AnsiState::Ground,
-                    _ => AnsiState::EscapeIntermediate,
-                };
-                None
-            }
-            AnsiState::Csi => {
-                state = match byte {
-                    0x1B => AnsiState::Escape,
-                    0x40..=0x7E => AnsiState::Ground,
-                    _ => AnsiState::Csi,
-                };
-                None
-            }
-            AnsiState::Osc => {
-                state = match byte {
-                    0x07 | 0x9C => AnsiState::Ground,
-                    0x1B => AnsiState::OscEscape,
-                    _ => AnsiState::Osc,
-                };
-                None
-            }
-            AnsiState::OscEscape => {
-                state = match byte {
-                    b'\\' => AnsiState::Ground,
-                    0x1B => AnsiState::OscEscape,
-                    _ => AnsiState::Osc,
-                };
-                None
-            }
-            AnsiState::StString => {
-                state = match byte {
-                    0x9C => AnsiState::Ground,
-                    0x1B => AnsiState::StStringEscape,
-                    _ => AnsiState::StString,
-                };
-                None
-            }
-            AnsiState::StStringEscape => {
-                state = match byte {
-                    b'\\' => AnsiState::Ground,
-                    0x1B => AnsiState::StStringEscape,
-                    _ => AnsiState::StString,
-                };
-                None
-            }
+            (Osc, 0x07 | 0x9c) => Ground,
+            (Osc | OscEscape, 0x1b) => OscEscape,
+            (OscEscape | StStringEscape, b'\\') => Ground,
+            (Osc | OscEscape, _) => Osc,
+            (StString, 0x9c) => Ground,
+            (StString | StStringEscape, 0x1b) => StStringEscape,
+            (StString | StStringEscape, _) => StString,
         };
-
-        let Some(byte) = visible.filter(|_| pos >= start_offset) else {
-            continue;
-        };
-        recent_positions.push_back(pos);
-        if recent_positions.len() > m {
-            recent_positions.pop_front();
-        }
-        while matched > 0 && byte != pattern[matched] {
-            matched = prefix[matched - 1];
-        }
-        if byte == pattern[matched] {
-            matched += 1;
-            if matched == m {
-                return Some((*recent_positions.front().unwrap(), pos + 1));
-            }
-        }
+        false
     }
-    None
-}
-
-/// 取走未读区前 n 字节（超出当前未读长度时取走全部），返回数据。调用方需已持有锁。
-fn take_prefix_inner(inner: &mut RingBuffer, n: usize) -> Vec<u8> {
-    let n = n.min(inner.len);
-    let tail = inner.tail();
-    let first = (inner.capacity - tail).min(n);
-    let mut out = Vec::with_capacity(n);
-    out.extend_from_slice(&inner.data[tail..tail + first]);
-    if first < n {
-        out.extend_from_slice(&inner.data[..n - first]);
-    }
-    inner.len -= n;
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_search_preserves_buffer_and_allows_a_later_match() {
+        let buffer = RingBuf::new(16);
+        buffer.push(b"READY");
+        let mut prepared = PreparedPattern::new(b"READY", false, None);
+        let miss = buffer.find_and_take_before(&mut prepared, true, Some(Instant::now()));
+        assert_eq!(miss, (None, Vec::new(), 0));
+        assert_eq!(buffer.stats(), (5, 0));
+        assert_eq!(
+            buffer.find_and_take_prepared(&mut prepared, true).1,
+            b"READY"
+        );
+    }
 
     #[test]
     fn basic_push_take() {
@@ -852,5 +839,181 @@ mod tests {
         rb.push(b"AB"); // head=2→write 2 字节，head=4 len=2
         let (all, _) = rb.take_prefix(100);
         assert_eq!(all, b"AB");
+    }
+
+    #[test]
+    fn overflow_counts_old_and_incoming_bytes_for_all_small_capacities() {
+        for capacity in 1..=16 {
+            for initial in 0..=capacity {
+                for incoming in 0..=2 * capacity {
+                    let rb = RingBuf::new(capacity);
+                    let stream: Vec<_> = (0..(initial + incoming) as u8).collect();
+                    rb.push(&stream[..initial]);
+                    rb.push(&stream[initial..]);
+                    let dropped = stream.len().saturating_sub(capacity);
+                    let (data, loss) = rb.take_all();
+                    assert_eq!(data, &stream[dropped..]);
+                    assert_eq!(
+                        loss, dropped as u64,
+                        "capacity={capacity}, initial={initial}, incoming={incoming}"
+                    );
+                }
+            }
+        }
+        let rb = RingBuf::new(4);
+        rb.push(b"AB");
+        rb.push(b"123456");
+        rb.push(b"78901");
+        assert_eq!(rb.take_all(), (b"8901".to_vec(), 9));
+    }
+
+    #[test]
+    fn ansi_preserves_utf8_across_chunks_ring_wrap_and_watermark() {
+        let rb = RingBuf::new(64);
+        rb.push(&[b'-'; 63]);
+        rb.clear();
+        let raw = "成 READY \x1b[31m中🚀文\x1b[0m!";
+        // “成” 的 0x90、🚀 的 0x9F 既跨读块，也可能落在写入水位之后。
+        rb.push(&raw.as_bytes()[..1]);
+        let watermark = rb.write_position();
+        for byte in &raw.as_bytes()[1..] {
+            rb.push(std::slice::from_ref(byte));
+        }
+        let (pos, _, _) = rb.find_and_take_ignoring_ansi("成".as_bytes(), false, Some(watermark));
+        assert_eq!(pos, None);
+        let (pos, data, _) =
+            rb.find_and_take_ignoring_ansi("READY 中🚀文".as_bytes(), true, Some(watermark));
+        assert_eq!(pos, Some(4));
+        assert_eq!(data, "成 READY \x1b[31m中🚀文".as_bytes());
+        assert_eq!(rb.take_all().0, b"\x1b[0m!");
+    }
+
+    #[test]
+    fn ansi_distinguishes_standalone_c1_and_utf8_inside_control_strings() {
+        let rb = RingBuf::new(128);
+        // “东” 的 UTF-8 末字节是 0x9C，不能提前终止 OSC 或 DCS。
+        rb.push(b"A\x9b31mB\x9d");
+        rb.push("东".as_bytes());
+        rb.push(b"hidden\x9cC\x90");
+        rb.push("东".as_bytes());
+        rb.push(b"hidden\x1b\\D");
+        assert_eq!(
+            rb.find_and_take_ignoring_ansi(b"hidden", false, None).0,
+            None
+        );
+        assert_eq!(
+            rb.find_and_take_ignoring_ansi(b"ABCD", false, None).0,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn read_snapshot_rejects_clears_replacements_and_overwrites() {
+        let rb = RingBuf::new(4);
+        assert!(rb.take_if_unchanged(0, 0).is_none());
+        rb.push(b"ABCD");
+        let (len, revision, _) = rb.read_snapshot();
+        assert_eq!(rb.clear_counted(), 4);
+        assert_eq!(rb.clear_counted(), 0);
+        assert!(rb.take_if_unchanged(len, revision).is_none());
+        rb.push(b"EFGH");
+        assert!(rb.take_if_unchanged(len, revision).is_none());
+
+        let (len, revision, _) = rb.read_snapshot();
+        rb.push(b"I");
+        assert!(rb.take_if_unchanged(len, revision).is_none());
+        let (len, revision, _) = rb.read_snapshot();
+        assert_eq!(
+            rb.take_if_unchanged(len, revision),
+            Some((b"FGHI".to_vec(), 1))
+        );
+
+        rb.push(b"J");
+        assert_eq!(
+            rb.take_all_with_revision(),
+            (b"J".to_vec(), 1, revision + 1)
+        );
+        assert_eq!(rb.take_all_with_revision(), (vec![], 1, revision + 1));
+    }
+
+    #[test]
+    fn prepared_match_rechecks_after_consumption_clear_and_overflow() {
+        let rb = RingBuf::new(5);
+        let mut query = PreparedPattern::new(b"OK", true, None);
+        rb.push(b"\x1b]0OK"); // 未结束的 OSC 隐藏 OK。
+        for _ in 0..2 {
+            assert_eq!(rb.find_and_take_prepared(&mut query, true).0, None);
+        }
+        rb.take_prefix(3);
+        // 消费只改变长度，写入版本不变。
+        assert_eq!(rb.find_and_take_prepared(&mut query, false).0, Some(0));
+        rb.clear();
+        rb.push(b"01234");
+        assert_eq!(rb.find_and_take_prepared(&mut query, true).0, None);
+        rb.push(b"OK"); // 覆盖时长度不变，写入版本改变。
+        assert_eq!(
+            rb.find_and_take_prepared(&mut query, true),
+            (Some(3), b"234OK".to_vec(), 2)
+        );
+        assert_eq!(rb.find_and_take_prepared(&mut query, true).0, None);
+    }
+
+    #[test]
+    fn prepared_miss_is_local_to_the_buffer() {
+        let first = RingBuf::new(4);
+        let second = RingBuf::new(4);
+        first.push(b"NO");
+        second.push(b"OK");
+        let mut query = PreparedPattern::new(b"OK", false, None);
+        assert_eq!(first.find_and_take_prepared(&mut query, true).0, None);
+        assert_eq!(second.find_and_take_prepared(&mut query, true).0, Some(0));
+    }
+
+    #[test]
+    fn prepared_ansi_match_reparses_incomplete_utf8_and_rejects_invalid_sequences() {
+        let rb = RingBuf::new(32);
+        let mut query = PreparedPattern::new("中文".as_bytes(), true, None);
+        rb.push(b"old:\xe4\xb8\xad\xe6\x96");
+        assert_eq!(rb.find_and_take_prepared(&mut query, true).0, None);
+        rb.push(b"\x87!");
+        assert_eq!(
+            rb.find_and_take_prepared(&mut query, true),
+            (Some(4), "old:中文".as_bytes().to_vec(), 0)
+        );
+
+        // F4 9B 80 80 超出 Unicode 范围，9B 仍按独立 CSI 处理。
+        rb.clear();
+        rb.push(b"\xf4\x9b\x80\x8031mOK");
+        assert_eq!(rb.find_and_take_ignoring_ansi(b"31m", false, None).0, None);
+        assert_eq!(
+            rb.find_and_take_ignoring_ansi(b"OK", false, None).0,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn prepared_kmp_tracks_overlapping_prefixes_and_visible_offsets() {
+        for ignore_ansi in [false, true] {
+            let rb = RingBuf::new(64);
+            let mut query = PreparedPattern::new(b"ABABX", ignore_ansi, None);
+            rb.push(b"ABAB");
+            assert_eq!(rb.find_and_take_prepared(&mut query, true).0, None);
+            if ignore_ansi {
+                rb.push(b"\x1b[34m");
+            }
+            rb.push(b"ABX!");
+            let (pos, data, loss) = rb.find_and_take_prepared(&mut query, true);
+            assert_eq!(pos, Some(2));
+            assert_eq!(loss, 0);
+            assert_eq!(
+                data,
+                if ignore_ansi {
+                    &b"ABAB\x1b[34mABX"[..]
+                } else {
+                    b"ABABABX"
+                }
+            );
+            assert_eq!(rb.take_all().0, b"!");
+        }
     }
 }
