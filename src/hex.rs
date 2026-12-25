@@ -21,7 +21,7 @@ pub fn encode(bytes: &[u8]) -> String {
     out
 }
 
-/// 将 hex 字符串解码为字节序列（宽松解析）。
+/// 将 hex 字符串解码为字节序列。每一组必须独立包含完整字节，不能跨分隔符拼接半字节。
 ///
 /// 接受以下形式（可混用）：
 /// - 空格/逗号/分号/换行分隔的字节组：`"41 54"`、`"41,54"`、`"41;54"`
@@ -38,42 +38,37 @@ pub fn encode(bytes: &[u8]) -> String {
 /// assert!(ser2mcp::hex::decode("zz").is_err());
 /// ```
 pub fn decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut cleaned = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        match c {
-            // 跳过分隔符与空白
-            ' ' | '\t' | '\r' | '\n' | ',' | ';' => {
-                chars.next();
-            }
-            // 跳过 0x / 0X 前缀
-            '0' if matches!(chars.clone().nth(1), Some('x') | Some('X')) => {
-                chars.next();
-                chars.next();
-            }
-            c if c.is_ascii_hexdigit() => {
-                cleaned.push(c.to_ascii_uppercase());
-                chars.next();
-            }
-            other => {
-                return Err(format!(
-                    "非法 hex 字符: {other:?}（仅允许 0-9 A-F a-f 及分隔符）"
-                ));
-            }
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for (i, group) in s
+        .split([' ', '\t', '\r', '\n', ',', ';'])
+        .filter(|word| !word.is_empty())
+        .enumerate()
+    {
+        let digits = group
+            .strip_prefix("0x")
+            .or_else(|| group.strip_prefix("0X"))
+            .unwrap_or(group);
+        if digits.is_empty()
+            || !digits.len().is_multiple_of(2)
+            || !digits.as_bytes().iter().all(u8::is_ascii_hexdigit)
+        {
+            return Err(format!(
+                "第 {} 组 hex 无效，每组需含偶数个十六进制数字，0x 前缀可省略",
+                i + 1
+            ));
+        }
+        for pair in digits.as_bytes().as_chunks::<2>().0 {
+            out.push(
+                (hex_val(pair[0].to_ascii_uppercase()) << 4)
+                    | hex_val(pair[1].to_ascii_uppercase()),
+            );
         }
     }
-    if !cleaned.len().is_multiple_of(2) {
-        return Err(format!(
-            "hex 字符串长度必须为偶数（当前有效字符数 {}）",
-            cleaned.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(cleaned.len() / 2);
-    let bytes = cleaned.as_bytes();
-    for i in (0..bytes.len()).step_by(2) {
-        let hi = hex_val(bytes[i]);
-        let lo = hex_val(bytes[i + 1]);
-        out.push((hi << 4) | lo);
+    if out.is_empty() {
+        return Err("hex 不能只有分隔符".into());
     }
     Ok(out)
 }
@@ -187,6 +182,15 @@ mod tests {
         assert!(decode("zz").is_err(), "非法字符应报错");
         assert!(decode("0x4").is_err());
         assert!(decode("41 5G").is_err());
+        for invalid in [
+            "0x1 0x2", "0x", ";, ", "A;B", "410x42", "0X 41", "1\t2", "１Ａ",
+        ] {
+            assert!(decode(invalid).is_err(), "{invalid:?}");
+        }
+        assert_eq!(
+            decode("0x4102, 0Xff;ABcd").unwrap(),
+            [0x41, 2, 255, 0xab, 0xcd]
+        );
     }
 
     #[test]
