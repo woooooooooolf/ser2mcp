@@ -252,3 +252,78 @@ async fn exercise_two_ports() {
     );
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn stalled_kernel_write_does_not_starve_a_second_pty_on_one_worker() {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ser2mcp"));
+    command.env("TOKIO_WORKER_THREADS", "1");
+    let client = common::connect_command(command).await.unwrap();
+    let (mut peer_a, a) = pair();
+    let (mut peer_b, b) = pair();
+    for port in [&a, &b] {
+        call(
+            &client,
+            "uart_open",
+            json!({"port":port, "read_timeout_ms":15000}),
+        )
+        .await
+        .unwrap();
+    }
+
+    // 向 A 发送远大于 Linux PTY 队列容量的数据。观察到实际出线的字节后仍不读走，
+    // 直到 B 的完整事务结束，确保服务不会依赖 A 的写调用返回才处理 B。
+    const SIZE: usize = 1024 * 1024;
+    let args = json!({"port":a, "mode":"text", "data":"A".repeat(SIZE)});
+    let sender = client.peer().clone();
+    let writing = tokio::spawn(async move { call(&sender, "uart_write", args).await });
+    timeout(Duration::from_secs(5), async {
+        while peer_a.bytes_to_read().unwrap() == 0 {
+            assert!(!writing.is_finished(), "A 在输出任何字节前就退出了");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("A 未进入驱动写入");
+
+    let echo = tokio::task::spawn_blocking(move || {
+        expect_bytes(&mut peer_b, b"PING");
+        peer_b.write_all(b"PONG").unwrap();
+        peer_b
+    });
+    let response = timeout(
+        Duration::from_secs(5),
+        call(
+            &client,
+            "uart_exchange",
+            json!({
+                "port":b, "data":"PING", "mode":"text", "read_mode":"text",
+                "max_bytes":4, "idle_ms":2000, "timeout_ms":3000
+            }),
+        ),
+    )
+    .await
+    .expect("A 的内核写入阻塞了 B")
+    .unwrap();
+    assert_eq!(response["data"], "PONG");
+    assert_eq!(response["written"], 4);
+    let _peer_b = echo.await.unwrap();
+    assert!(!writing.is_finished(), "B 完成前 A 的大写入不应已返回");
+
+    let drain = tokio::task::spawn_blocking(move || {
+        expect_bytes(&mut peer_a, &vec![b'A'; SIZE]);
+        peer_a
+    });
+    let (written, peer) = timeout(Duration::from_secs(10), async {
+        tokio::join!(writing, drain)
+    })
+    .await
+    .expect("恢复读取后 A 未完成");
+    let _peer_a = peer.unwrap();
+    assert_eq!(written.unwrap().unwrap()["written"], SIZE);
+    for name in [&a, &b] {
+        call(&client, "uart_close", json!({"port":name}))
+            .await
+            .unwrap();
+    }
+    client.cancel().await.unwrap();
+}

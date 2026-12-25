@@ -15,10 +15,16 @@ impl ClientHandler for TestClient {}
 
 pub async fn connect() -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, TestClient>>
 {
-    let bin = env!("CARGO_BIN_EXE_ser2mcp");
+    connect_command(Command::new(env!("CARGO_BIN_EXE_ser2mcp"))).await
+}
+
+/// 允许用子进程专属的运行时选项验证真实服务，不修改测试进程的环境。
+pub async fn connect_command(
+    command: Command,
+) -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, TestClient>> {
     let client = TestClient
         .serve(
-            TokioChildProcess::new(Command::new(bin))
+            TokioChildProcess::new(command)
                 .map_err(RmcpError::transport_creation::<TokioChildProcess>)?,
         )
         .await?;
