@@ -8,8 +8,12 @@
 //! 并发模型：`RingBuf` 内部用 `std::sync::Mutex` 保护环形区，
 //! 写入后通过 `tokio::sync::Notify` 唤醒等待中的读取者。
 
-use std::borrow::Cow;
-use std::collections::VecDeque;
+mod matcher;
+#[cfg(test)]
+use matcher::AnsiState;
+pub(crate) use matcher::PreparedPattern;
+use matcher::{SCAN_BYTES, Scan};
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +29,9 @@ pub const MAX_PATTERN_SIZE: usize = 64 * 1024;
 pub struct RingBuf {
     // 缓存匹配失败时仅保留身份。缓冲释放后，复用相同地址的新缓冲也不会误用缓存。
     identity: Arc<()>,
+    // 写入与扫描按 entry → inner 取锁，拿到 inner 即释放 entry。
+    // 这样有写线程已经等在 inner 时，下一段扫描不能抢先再次取锁。
+    entry: Mutex<()>,
     inner: Mutex<RingBuffer>,
     notify: Notify,
 }
@@ -35,15 +42,21 @@ impl RingBuf {
         let capacity = capacity.clamp(1, MAX_BUFFER_SIZE);
         Arc::new(Self {
             identity: Arc::new(()),
+            entry: Mutex::new(()),
             inner: Mutex::new(RingBuffer::new(capacity)),
             notify: Notify::new(),
         })
     }
 
+    fn lock_stream(&self) -> std::sync::MutexGuard<'_, RingBuffer> {
+        let _turn = self.entry.lock().unwrap();
+        self.inner.lock().unwrap()
+    }
+
     /// 写入数据。满则覆盖最旧数据并累计溢出计数，随后唤醒等待者。
     pub fn push(&self, data: &[u8]) {
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_stream();
             inner.push(data);
         }
         self.notify.notify_one();
@@ -173,39 +186,35 @@ impl RingBuf {
         deadline: Option<Instant>,
         stopped: impl Fn() -> bool,
     ) -> (Option<usize>, Vec<u8>, u64) {
-        let mut inner = self.inner.lock().unwrap();
         let expired = || stopped() || deadline.is_some_and(|limit| Instant::now() >= limit);
-        if expired() {
-            return (None, Vec::new(), inner.overflow_total);
+        let mut inner = self.lock_stream();
+        // 首次检查大缓冲时分段让读线程入环。预算只取一次，即使生产者持续覆盖、
+        // 反复改变 ANSI 起点，也会在有限轮次后以锁内最新状态收尾。
+        let mut pauses = inner.len.saturating_sub(1) / SCAN_BYTES;
+        loop {
+            if expired() {
+                return (None, Vec::new(), inner.overflow_total);
+            }
+            let may_pause = pauses != 0 && inner.write_position != u64::MAX;
+            match prepared.search(&self.identity, &inner, may_pause, expired) {
+                Scan::More => {
+                    drop(inner);
+                    pauses -= 1;
+                    inner = self.lock_stream();
+                }
+                Scan::Hit(start, end) if !expired() => {
+                    let data = if consume {
+                        inner.take_prefix(end)
+                    } else {
+                        Vec::new()
+                    };
+                    return (Some(start), data, inner.overflow_total);
+                }
+                Scan::Miss | Scan::Stopped | Scan::Hit(..) => {
+                    return (None, Vec::new(), inner.overflow_total);
+                }
+            }
         }
-        // 清空和消费会使长度减小，写入（包括满缓冲覆盖）一定推进版本。
-        // 不同缓冲可能有相同的长度和版本，缓存只对上次检查的缓冲有效。
-        let unchanged = prepared
-            .last_miss
-            .as_ref()
-            .is_some_and(|(id, len, revision)| {
-                Arc::ptr_eq(&self.identity, id)
-                    && inner.len == *len
-                    && inner.write_revision == *revision
-            });
-        if unchanged {
-            return (None, Vec::new(), inner.overflow_total);
-        }
-
-        let Some((start, end)) = prepared.search(&inner) else {
-            prepared.last_miss = Some((self.identity.clone(), inner.len, inner.write_revision));
-            return (None, Vec::new(), inner.overflow_total);
-        };
-        prepared.last_miss = None;
-        if expired() {
-            return (None, Vec::new(), inner.overflow_total);
-        }
-        let data = if consume {
-            inner.take_prefix(end)
-        } else {
-            Vec::new()
-        };
-        (Some(start), data, inner.overflow_total)
     }
 
     /// 取走未读区前 n 字节（超出当前未读长度时取走全部），返回数据与**累计**溢出字节数。
@@ -334,205 +343,12 @@ impl RingBuffer {
     }
 }
 
-/// 单次 expect 的搜索状态。模式和水位固定，未命中时记住同一缓冲的状态。
-pub(crate) struct PreparedPattern<'a> {
-    pattern: Cow<'a, [u8]>,
-    prefix: Vec<usize>,
-    ignore_ansi: bool,
-    min_position: Option<u64>,
-    end_position: Option<u64>,
-    last_miss: Option<(Arc<()>, usize, u64)>,
-    visible_positions: VecDeque<usize>,
-}
-
-impl<'a> PreparedPattern<'a> {
-    pub(crate) fn new(
-        pattern: impl Into<Cow<'a, [u8]>>,
-        ignore_ansi: bool,
-        min_position: Option<u64>,
-    ) -> Self {
-        let pattern = pattern.into();
-        // 公开的 RingBuf API 也可能直接收到超长模式，不为它分配前缀表。
-        let len = if pattern.len() <= MAX_PATTERN_SIZE {
-            pattern.len()
-        } else {
-            0
-        };
-        let mut prefix = vec![0; len];
-        let mut matched = 0;
-        for i in 1..len {
-            while matched > 0 && pattern[i] != pattern[matched] {
-                matched = prefix[matched - 1];
-            }
-            if pattern[i] == pattern[matched] {
-                matched += 1;
-            }
-            prefix[i] = matched;
-        }
-
-        Self {
-            pattern,
-            prefix,
-            ignore_ansi,
-            min_position,
-            end_position: None,
-            last_miss: None,
-            visible_positions: VecDeque::with_capacity(if ignore_ansi { len } else { 0 }),
-        }
-    }
-
-    /// 零超时只检查探测时已有的字节。绝对上界在环绕覆盖和 clear 后仍有效。
-    pub(crate) fn before(mut self, end: u64) -> Self {
-        self.end_position = Some(end);
-        self.last_miss = None;
-        self
-    }
-
-    /// 返回原始字节在当前未读区中的半开区间。
-    fn search(&mut self, inner: &RingBuffer) -> Option<(usize, usize)> {
-        let buffer_start = inner.write_position.saturating_sub(inner.len as u64);
-        let relative =
-            |position: u64| position.saturating_sub(buffer_start).min(inner.len as u64) as usize;
-        let start = self.min_position.map_or(0, relative);
-        let end = self.end_position.map_or(inner.len, relative);
-        let len = self.pattern.len();
-        if len == 0 {
-            return Some((start, start));
-        }
-        if len > MAX_PATTERN_SIZE || len > end.saturating_sub(start) {
-            return None;
-        }
-
-        let tail = inner.tail();
-        let first = (inner.capacity - tail).min(inner.len);
-        let byte_at = |index: usize| {
-            if index < first {
-                inner.data[tail + index]
-            } else {
-                inner.data[index - first]
-            }
-        };
-        let mut matched = 0;
-        if !self.ignore_ansi {
-            for pos in start..end {
-                if self.advance(&mut matched, byte_at(pos)) {
-                    return Some((pos + 1 - len, pos + 1));
-                }
-            }
-            return None;
-        }
-
-        // ANSI 从未读区起点解析，水位可能位于跨块控制序列或 UTF-8 字符内部。
-        let mut state = AnsiState::Ground;
-        let mut utf8_end = 0;
-        self.visible_positions.clear();
-        for pos in 0..end {
-            let byte = byte_at(pos);
-            let visible = if pos < utf8_end {
-                // 合法字符的续字节不可当作独立 C1，也不能提前结束 OSC/DCS。
-                matches!(state, AnsiState::Ground)
-            } else {
-                if (0xc2..=0xf4).contains(&byte) {
-                    utf8_end = pos + utf8_width(byte, pos, end, byte_at);
-                }
-                state.visible(byte)
-            };
-            if !visible || pos < start {
-                continue;
-            }
-            if self.visible_positions.len() == len {
-                self.visible_positions.pop_front();
-            }
-            self.visible_positions.push_back(pos);
-            if self.advance(&mut matched, byte) {
-                return Some((self.visible_positions[0], pos + 1));
-            }
-        }
-        None
-    }
-
-    /// KMP 仅处理参与比较的字节。调用方负责映射回原始位置。
-    fn advance(&self, matched: &mut usize, byte: u8) -> bool {
-        while *matched > 0 && byte != self.pattern[*matched] {
-            *matched = self.prefix[*matched - 1];
-        }
-        if byte == self.pattern[*matched] {
-            *matched += 1;
-        }
-        *matched == self.pattern.len()
-    }
-}
-
-/// 只对可能的多字节首字节调用。跨环形边界最多复制 4 字节，拒绝截断和非法编码。
-fn utf8_width(first: u8, pos: usize, len: usize, byte_at: impl Fn(usize) -> u8) -> usize {
-    let width = first.leading_ones() as usize;
-    if pos + width > len {
-        return 0;
-    }
-    let mut bytes = [first; 4];
-    for (offset, byte) in bytes[1..width].iter_mut().enumerate() {
-        *byte = byte_at(pos + 1 + offset);
-    }
-    if std::str::from_utf8(&bytes[..width]).is_ok() {
-        width
-    } else {
-        0
-    }
-}
-
-/// ANSI 匹配扫描状态。这里处理终端常见的 CSI、OSC 及由 ST 结束的字符串类
-/// 控制序列；其它两字节 ESC 序列也作为不可见控制序列跳过。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnsiState {
-    Ground,
-    Escape,
-    EscapeIntermediate,
-    Csi,
-    Osc,
-    OscEscape,
-    StString,
-    StStringEscape,
-}
-
-impl AnsiState {
-    /// 推进 ANSI 状态，返回该字节是否参与可见文本匹配。
-    fn visible(&mut self, byte: u8) -> bool {
-        use AnsiState::*;
-        *self = match (*self, byte) {
-            (Ground, 0x1b) => Escape,
-            (Ground, 0x9b) => Csi,
-            (Ground, 0x9d) => Osc,
-            (Ground, 0x90 | 0x98 | 0x9e | 0x9f) => StString,
-            (Ground, 0x80..=0x9f) => Ground,
-            (Ground, _) => return true,
-
-            (Escape, b'[') => Csi,
-            (Escape, b']') => Osc,
-            (Escape, b'P' | b'X' | b'^' | b'_') => StString,
-            (Escape | EscapeIntermediate | Csi, 0x1b) => Escape,
-            (Escape, 0x20..=0x2f) => EscapeIntermediate,
-            (Escape, _) => Ground,
-            (EscapeIntermediate, 0x30..=0x7e) => Ground,
-            (EscapeIntermediate, _) => EscapeIntermediate,
-            (Csi, 0x40..=0x7e) => Ground,
-            (Csi, _) => Csi,
-
-            (Osc, 0x07 | 0x9c) => Ground,
-            (Osc | OscEscape, 0x1b) => OscEscape,
-            (OscEscape | StStringEscape, b'\\') => Ground,
-            (Osc | OscEscape, _) => Osc,
-            (StString, 0x9c) => Ground,
-            (StString | StStringEscape, 0x1b) => StStringEscape,
-            (StString | StStringEscape, _) => StString,
-        };
-        false
-    }
-}
-
 #[cfg(test)]
 mod benchmark;
 #[cfg(test)]
 mod differential;
+#[cfg(test)]
+mod incremental;
 
 #[cfg(test)]
 mod tests {

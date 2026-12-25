@@ -97,6 +97,10 @@ fn fragmented_stream() {
     for ansi in [false, true] {
         fragmented(ansi, MIB + MARKER.len(), MIB, "growing");
         fragmented(ansi, 64 * 1024, MIB / 4, "rolling");
+        if ansi {
+            // 让每次覆盖后的第一个字节落在颜色转义序列内部。
+            fragmented(ansi, 64 * 1024 - 4, MIB / 4, "rolling_offset");
+        }
         contended_push(ansi);
     }
 }
