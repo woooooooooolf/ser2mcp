@@ -12,7 +12,7 @@ ser2mcp is a local UART serial-port MCP server. It exposes port discovery, confi
 
 ## Core Capabilities
 
-- 14 `uart_*` tools for multiple ports, runtime reconfiguration, write-and-read exchanges, and pattern-based timing workflows
+- 14 `uart_*` tools for concurrent operation on independent ports, runtime reconfiguration, write-and-read exchanges, and pattern-based timing workflows
 - Continuous background reading, ring overflow counters, one replayable receive snapshot per open port and access to buffered data after a disconnect
 - Hex, UTF-8 text, and receive-only text-escaped modes for binary protocols and terminal logs
 - One-call local-file streaming through `uart_send_file`, with continuous base64, progress, estimation, and cancellation
@@ -78,14 +78,26 @@ Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify wit
 | `uart_open` / `uart_configure` / `uart_close` | Open, reconfigure, and close a port |
 | `uart_write` | Send data without waiting for a reply |
 | `uart_read` | Wait for input, continue to the next page or replay by snapshot ID and byte offset |
-| `uart_exchange` | Write a short command and perform idle-based reading in one I/O critical section |
+| `uart_exchange` | Write a short command and wait for idle in one exclusive operation on the selected port |
 | `uart_expect` | Optionally send data, then wait for an output pattern |
 | `uart_expect_send` | Send a reply immediately after a pattern matches |
 | `uart_available` / `uart_clear` | Inspect port, snapshot, overflow and send state, or discard buffered data and the snapshot |
 | `uart_send_estimate` | Estimate file-send bytes and duration without opening a port |
 | `uart_send_file` / `uart_send_cancel` | Stream a local file in one blocking call; request cancellation of an active transfer |
 
-Every tool except `uart_list_ports` and `uart_send_estimate` requires `port`. The port name (for example, `COM3` or `/dev/ttyUSB0`) is the handle. Ordinary I/O, configuration, expect, and close operations share a global I/O lock; they queue during file sending, while `uart_available` / `uart_clear` remain concurrent. If the host permits concurrent calls, or a later task can still access the same service, `uart_send_cancel` can request cancellation of an active transfer.
+Every tool except `uart_list_ports` and `uart_send_estimate` requires `port`. The port name (for example, `COM3` or `/dev/ttyUSB0`) is the handle.
+
+## Concurrent ports
+
+While `COM3` waits for a boot marker or sends a file, `COM4` can exchange data, change settings and close independently. The host must support concurrent calls to the same server instance. Build from the current source or check that the `instructions` returned by `initialize` explicitly describe independent ports. `Ser2McpResponseV1` identifies the response structure only. Avoid using different names for the same physical port.
+
+| Operation | Behavior on the selected session |
+|---|---|
+| Read and replay, write, exchange, expect and automatic reply, configure, send file | Each takes an exclusive turn in queue order. Other ordinary I/O cannot run between the write and read of an exchange or between file chunks |
+| `uart_available`, `uart_clear`, `uart_send_cancel` | These bypass the queue. Clearing discards the snapshot and live unread data. Send cancellation targets only the currently active file |
+| `uart_close` | Interrupts waiters and requests cancellation of the active file, then waits for in-flight driver calls and the reader thread to finish. Reopening the same name during cleanup returns `port_closing` |
+
+Each open creates a new queue. Request IDs, submission order and response order cannot establish the actual order of entry. For dependent actions, wait for and verify the previous result before continuing. The receive timeout (`timeout_ms`) starts after queueing and any initial write. Budget for queueing, driver calls and response delivery in the host timeout. Ports still share process resources and the stdio transport, so there is no hard real-time guarantee.
 
 ## MCP contract
 
@@ -119,14 +131,14 @@ Important semantic boundaries:
 - `new_data_observed` from `uart_read` / `uart_exchange` reports whether new ingress was observed after the call began; `pending` reports unread buffered data in the return-time snapshot. `pending=false` does not prove that the device will not produce later output or that the command completed.
 - Both `timeout` and `device_error` can return either zero bytes or partial output from `uart_read` and `uart_exchange`.
 - `matched=true` only proves that the pattern matched within the selected scope under raw-byte or ANSI-ignoring semantics; it does not prove transaction success. Use prompts/output markers for terminals, status codes or transaction IDs for AT/no-echo MCUs, and frame fields plus validation for binary protocols.
-- `uart_expect.match_scope="buffer"` (the default) includes historical unread data. With `"new"`, the server records a byte position after acquiring the I/O lock and before the optional write. Only later bytes can start a match. On terminals with input echo, disable echo or use an output marker whose complete pattern does not occur contiguously in the command text.
+- `uart_expect.match_scope="buffer"` (the default) includes historical unread data. With `"new"`, the server records a byte position when the request gets its turn on this session, before the optional write. Only later bytes can start a match. On terminals with input echo, disable echo or use an output marker whose complete pattern does not occur contiguously in the command text.
 - Patterns match raw bytes by default. On colorized terminals, explicitly set `ignore_ansi=true` to skip common CSI, OSC, and related ANSI control sequences while matching. This option does not modify the raw buffer or returned data; do not enable it for binary protocols.
-- Both expect tools check the buffer immediately, even when `timeout_ms=0`. The server uses observation time for subsequent checks. A match first observed after the deadline will not trigger a reply. If writing a reply fails after a match, check the reported consumption, write progress, and device state before retrying.
+- With `timeout_ms=0` both expect tools check only bytes already present at the start of the probe and still retained. For positive timeouts the server uses observation time. A match first observed after the deadline will not trigger a reply. If writing a reply fails after a match, check the reported consumption, write progress, and device state before retrying.
 - `uart_expect_send.newline` applies to `reply`. For a terminal reply, use `reply_mode="text"` with `newline="crlf"` instead of embedding the line ending in the reply text.
 - By default `uart_expect` captures through the end of a match. The marker can appear on a later page. Bytes after it stay in the live buffer.
 - Tools with arguments reject unknown fields instead of silently ignoring them. `buffer_size` can only be set by `uart_open`; close and reopen the port to change it.
 - Multiple COM entries with the same USB serial may be separate UART instances exposed by one chip. Do not merge them by serial alone; confirm each port name and function.
-- Once `uart_close` starts, newly queued ordinary I/O and configuration calls are rejected. Operations queued for a prior session cannot carry over to a reopened port. `uart_write` never implicitly reopens a port after close; call `uart_open` explicitly before continuing.
+- Pending requests cannot carry over to a reopened port. After `uart_close` returns `closed=true`, explicitly call `uart_open` to use the port again.
 - `overflow_delta > 0` means that ring-buffer data was overwritten, so the current read has a gap.
 - The overflow fields from `uart_send_file` are return-time snapshots. Check the latest `overflow_total` with `uart_available` or `uart_read` afterward; zero is not final proof that no overflow occurred.
 - `uart_send_file` blocks until it finishes by default. For long transfers or hosts with unknown concurrency support, explicitly set `max_duration_ms` from the estimate and host call timeout; the next checkpoint after expiry returns `reason="duration_limit"`.
@@ -155,13 +167,17 @@ For example, an exchange that receives 12000 bytes returns `offset=0`, `bytes=81
 
 ## Cancellation, sessions, and write progress
 
-- The development build binds a file transfer to its port session before opening the file, then checks that session again after acquiring the I/O lock. Reopening a port under the same name cannot redirect a pending transfer. `uart_send_cancel` targets active transfers only.
+- `uart_send_file` binds to a session and opens the source file only when it gets its turn. During file preparation, `send.active=false` and the previous progress remains visible. `max_duration_ms` excludes queueing and opening the file. Pass the estimated `file_size` as `expected_raw_bytes` to detect a length change while waiting.
 - Once received, MCP `notifications/cancelled` interrupts that request's queue and input waits, including an automatic reply still waiting for its trigger. `uart_close` also wakes waiters on the target port. Writes already submitted to the driver cannot be undone. Active transfers stop at checkpoints. A client timeout does not guarantee cancellation was delivered. Cancelled calls may have no response. Check device state before retrying.
 - Both expect tools reject a pattern outside `1..=min(65536, buffer_size)` decoded bytes before writing anything. With ANSI filtering, the actual stream may need additional room for control sequences.
 - Every execution error has `code`, `stage`, `message`, `field`, `written`, `consumed_bytes`, `chunks` and `snapshot`. Fields without applicable details are null. For example, `stage="read", written=2` on `uart_exchange` means the driver accepted two bytes before a read failure. Peer delivery remains unknown. Never infer zero progress from a missing result or a validation message.
 - For a stable source file, pass `uart_send_estimate.file_size` as `uart_send_file.expected_raw_bytes`, even for base64. A mismatch at open prevents any transmission. The initial raw length bounds the stream. Early EOF or a detected length change is an error. A `prepare` failure leaves the previous progress record intact. Mid-transfer errors report total accepted output in `written` and flushed chunks in `chunks`. Verify a peer hash to catch same-length edits. Plan a receiver timeout and terminal recovery for length-based receivers.
 
+Async Rust applications can use `open_configured`, `available_async`, `clear_async` and `close_cancellable` to keep driver calls, status sampling and cleanup off Tokio workers. `open`, `available` and `clear` remain synchronous.
+
 Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](examples/loopback.rs).
+
+The helper script runs its action list sequentially. Use a client that can submit concurrent requests to work on several ports in parallel.
 
 For receive actions in `scripts/mcp_cli.py`, enable `"follow_pages": true` on builds advertising `Ser2McpResponseV1`, for example `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`. By default only one page is printed. When enabled, the script reads to the end of this snapshot in the same process, prints one JSON line per page and labels continuations `uart_read`. It does not fetch the next live batch. Each request has its own timeout. A tool error or invalid page stops the sequence.
 

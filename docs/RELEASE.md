@@ -124,7 +124,7 @@ Linux/macOS 使用：
 
 `tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。用独立的 JSON Schema Draft 2020-12 校验器验证每个工具的输入、输出和实际响应。修改契约时同步更新 [MCP 接口契约](MCP_CONTRACT.md)、SKILL、初始化提示、辅助客户端和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。
 
-Linux 常规测试包含 `tests/pty.rs`、`tests/pty_stdio.rs` 和 `tests/loopback.rs` 的软件回环，覆盖挂断唤醒、3 MiB 分页交付和断线后拒写。验收记录中分别标注软件回环和真实硬件结果。
+Linux 常规测试包含 `tests/pty.rs`、`tests/pty_stdio.rs`、`tests/multiport.rs` 及 `tests/loopback.rs` 的软件回环，覆盖挂断唤醒、3 MiB 分页交付、断线后拒写和同一服务的双端口并发。可用 `TOKIO_WORKER_THREADS=1 cargo test --locked --test multiport` 单独验证文件发送时另一端口可交互与重开、同口写入有序，以及内核写入背压下另一端口仍能收发。验收记录中分别标注软件回环和真实硬件结果。
 
 如果本次变更影响串口读写、缓冲、超时、取消或文件传输语义，还必须执行真实 TX-RX 回环测试：
 

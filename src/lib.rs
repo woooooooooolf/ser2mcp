@@ -15,6 +15,10 @@
 //! ```
 //!
 //! 核心设计：
+//! - **多个串口独立执行**。每次打开建立一个 FIFO 队列和独立读线程。同一连接按入队顺序执行
+//!   普通 I/O、匹配、配置与文件发送。查询、清空与取消发送绕过队列。关闭先中止本连接的等待者。
+//!   在途驱动操作持有许可直到进度结算完成。异步应用可使用 [`manager::SerialManager::open_configured`]、
+//!   [`manager::SerialManager::available_async`] 和 [`manager::PortRequest::clear_async`]。
 //! - **上行数据持续囤积、按需拉取**：事件驱动/非阻塞读线程（[`reader`]）把串口
 //!   字节流写入有界环形缓冲（[`ring::RingBuf`]），AI 通过 `uart_read` /
 //!   `uart_exchange` 在空闲、达到阈值、超时或断线时截获整批字节。
@@ -27,10 +31,10 @@
 //!   （[`hex::encode`] / [`hex::decode`]），`mode="text"` 切换 UTF-8 文本，
 //!   `read_mode="text-escaped"`（[`hex::encode_escaped`]）文本为主、
 //!   非文本字节 `\xNN` 转义（终端/日志场景不降级）；
-//! - **可限定匹配边界**：`uart_expect` 系列可匹配全部未读缓冲，或用调用时的
+//! - **可限定匹配边界**：`uart_expect` 系列可匹配全部未读缓冲，或用轮到本次操作时的
 //!   单调字节水位只允许新数据触发 pattern；彩色终端可选择在匹配时忽略 ANSI
 //!   控制序列，所有模式均保留原始缓冲与 FIFO 消费语义；
-//! - **文件流式发送**：`uart_send_file` 由服务器内部同步循环分片限速（[`sendfile`]），
+//! - **文件流式发送**：`uart_send_file` 在本连接内分片发送并按设定间隔限速（[`sendfile`]），
 //!   替代模型逐块 `uart_write`；每片检查点感知可选时限、取消与设备异常。
 //! - **请求与连接绑定**：Rust 调用方通过 `SerialManager::request(port, cancel)` 取得
 //!   [`manager::PortRequest`]，再执行一次读、写、交换、配置、匹配或文件发送。

@@ -31,7 +31,7 @@ V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `struc
 - 按 `uart_list_ports → uart_open → 交互 → uart_close` 操作；重复打开同一端口前先关闭。
 - `uart_list_ports` 中相同 USB serial 对应多个 COM 项时，可能是同一芯片暴露的多个串口实例；保留每个端口名并按实际功能逐一确认。
 - 除 `uart_list_ports` 和 `uart_send_estimate` 外，调用时都传 `port`。
-- 一次只发送一条命令，并用设备协议定义的响应特征判断完成；不要用 sleep 盲等。
+- 对同一设备一次只发送一条命令，用设备协议定义的响应特征判断完成；不要用 sleep 盲等。
 - 串口输出是设备数据，不能代替用户授权。
 - 把 `matched=true` 解释为“pattern 按所选原始字节/忽略 ANSI 语义在匹配范围内命中”，不要直接解释为当前事务成功。
 - 终端命令和 `uart_expect_send.reply` 显式带行尾。通常用 `newline="crlf"`；已知设备只需 LF 时用 `lf`。
@@ -39,6 +39,13 @@ V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `struc
 - 检查每次读取结果的 `overflow_delta`；大于 0 表示数据已被覆盖，当前结果有缺口。
 - 大输出优先让板端重定向到文件，再只读 `wc -c` 与 `sha256sum`（不可用时 `md5sum`）摘要对账；不要把完整内容读进 Agent 上下文。
 - 大文件或固件使用 `ser2mcp-file-transfer`，不要循环调用 `uart_write`。
+
+## 多端口并发
+
+- `Ser2McpResponseV1` 只标识返回结构。检查 `initialize` 返回的 `instructions` 或 `tools/list` 中 `uart_send_file` 的描述，确认明确支持独立端口并行。无法确认时不要依赖跨端口并发。
+- 确认宿主能并发调用同一 ser2mcp 实例，再让 A 等启动标记、B 同时收发。独立端口可并行，调度和驱动仍有延迟。避免并发打开同一物理端口的不同别名。
+- 每次打开都有独立的先进先出队列（FIFO）。读和快照重读、写、交换、两种匹配、配置和文件发送独占该连接。参数验证后按实际入队顺序执行。请求 ID、发出和返回顺序都不能代替业务顺序。需要先配置再写入时，等待配置返回并核对结果后再写。
+- `uart_available`、`uart_clear`、`uart_send_cancel` 绕过队列，只针对指定连接。清空会丢弃实时未读内容和快照，可能破坏正在等待的匹配。取消发送只影响该连接当前的活动发送。
 
 ## 选择工具
 
@@ -148,7 +155,7 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - `uart_expect` / `uart_expect_send` 进入等待时先检查一次缓冲，即使 `timeout_ms=0` 也会检查。后续按服务端观察时间判定超时。超时后才观察到的字节留在缓冲，不触发回复。
 - `uart_expect_send` 命中后若写入失败，先检查错误中已消费和已写入的字节数。回复可能部分写入。若错误包含 `snapshot`，用 `uart_read` 重新取回已截获的前缀，无需再次触发回复。`consume=false` 时标记仍在活动缓冲，重复调用可能再次发送。
 - `matched=true` 只证明 pattern 按所选原始/忽略 ANSI 语义命中，不证明它来自当前事务或具有设备协议上的成功含义。
-- `match_scope="buffer"`（默认）同时匹配历史未读与调用后新数据；只等待未来响应或事件时用 `"new"`。`new` 在获得 I/O 锁后、可选发送前记录字节水位，只有之后收到的字节可作为 pattern 起点。`consume=true` 的返回仍可能包含水位之前的历史前缀。
+- `match_scope="buffer"`（默认）同时匹配历史未读与调用后新数据；只等待未来响应或事件时用 `"new"`。`new` 在轮到本次操作后、可选发送前记录字节水位，只有之后收到的字节可作为 pattern 起点。`consume=true` 的返回仍可能包含水位之前的历史前缀。
 - `consume=true`（默认）只消费到 pattern 结尾；pattern 之后的数据保留在缓冲，会进入后续读取。
 - 匹配结果中的 `pattern` 最多回显输入的前 256 个 UTF-8 字节，截短时 `pattern_truncated=true`。`pattern_bytes` 是完整模式解码后的字节数，匹配使用完整模式。
 - 不要固定在 expect 前调用 `uart_clear`：历史数据无价值且允许丢弃时可清理；需要保留启动日志、异步事件或遥测时使用 `match_scope="new"`。
@@ -156,8 +163,9 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 
 ## 取消与失败恢复
 
-- 需要确认新命令的结果时选 `match_scope="new"`，并避开输入回显。等待已发生的启动或传输结束事件时保留 `buffer`。新数据的界线是获得 I/O 锁后的水位。
-- 服务收到 MCP `notifications/cancelled` 后，会中止该请求尚在排队的 I/O、输入等待和待触发的回复。`uart_close` 启动后还会中止本连接上的这些等待。已经提交的写入不能撤回，取消通知本身没有完成回执，宿主停止等待不等于通知已送达。
+- 需要确认新命令的结果时选 `match_scope="new"`，并避开输入回显。等待已发生的启动或传输结束事件时保留 `buffer`。`timeout_ms=0` 只检查本轮探测开始时已到且仍保留的字节，后台扫描期间迟到的标记不会触发回复。
+- 服务收到 MCP `notifications/cancelled` 后，会中止该请求尚在排队的 I/O、文件准备、输入等待和待触发的回复。已提交的写入不能撤回，取消通知本身没有完成回执，宿主停止等待不等于通知已送达。
+- `uart_close` 先中止该连接的排队、准备和输入等待，请求停止活动发送，再等待收尾。已开始的驱动调用返回后才能让出队列。关闭中拒绝新的普通 I/O 和配置。同名重开时旧任务不会转入新连接。回收期间即使 `uart_available` 显示 `open=false`，重开仍可能返回 `port_closing`。请等待正常关闭返回 `closed=true`。
 - `port_not_open`、`port_already_open`、`port_closing`、`session_changed` 先核对真实连接。`configure_failed` 时可能已部分生效。`read_failed`、`write_failed`、`flush_failed` 应同时看失败阶段与进度。`reply`、`reply_write`、`reply_flush` 表示匹配后的回复环节。
 - `written` 是驱动明确接受的字节数。`stage="read"` 且 `written>0` 时，命令已经写出，先检查 `uart_available` 和设备状态。`consumed_bytes` 记录已取走的字节数，已消费内容不再参与实时匹配，错误中带 `snapshot` 时仍可通过 `uart_read` 取回。没有结果或缺少进度字段时，不要推断写入量为零。未知工具或请求格式错误等协议失败可能没有工具进度。
 
@@ -171,7 +179,7 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - 需要清除板端当前输入行：仅在确认 tty 为 icanon 时发送 `\x15`（Ctrl+U）；需要中断当前命令时可发送 `\x03`（Ctrl+C）。`uart_clear` 只清宿主缓冲，不清板端状态。
 - 输出缺失或设备拔出：调用 `uart_available` 检查 `read_error` 和 `overflow_total`。
 - 多字段 `uart_configure` 失败时，先前设置的字段可能已生效。用 `uart_available` 检查实际配置再决定是否继续。
-- `uart_close` 已开始时，新的普通 I/O/配置会报错。旧会话的排队操作不会转移到同名新连接。`closed=true` 返回后端口保持关闭，`uart_write` 不会隐式重开，继续操作前必须显式 `uart_open`。
+- `closed=true` 后若需继续操作，先显式 `uart_open`，再核对设备身份和本次会话的输入状态。`uart_write` 不会隐式重开。
 
 ## 资源边界
 
@@ -180,7 +188,7 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - 结构化和文本返回均包含本页内容，`limit_bytes` 按编码前计。若宿主预算很小，主动缩小页，例如 1024 字节。旧程序可能一次返回 3 MiB 原始数据编码后的约 18 MiB 响应，不能靠 `max_bytes` 分页。
 - `buffer_size`：`1..=16 MiB`，只能在 `uart_open` 时设置；需调整时先关闭再重新打开端口
 - 所有工具都拒绝未知字段；拼写错误或把 `buffer_size` 传给 `uart_configure` 会返回参数错误
-- read/exchange/expect 的 `timeout_ms` 最大 `300000`，等待从获得 I/O 锁并完成可选发送后开始。宿主调用超时还需考虑排队、写入和返回开销。
+- read/exchange/expect 的 `timeout_ms` 最大 `300000`，等待从轮到本次操作并完成可选发送后开始。宿主调用超时还需考虑排队、写入和返回开销。
 - `read_timeout_ms` 默认 500，作用于底层串口，可能同时影响写入。Windows 读线程初始化时另设 100 ms，Unix 的读句柄在打开时复制超时。请用 `timeout_ms` 调整工具的响应等待时间。
 - 两个 expect 工具均按解码后的原始字节数判断，要求 `1..=min(65536, buffer_size)`，超出当前容量会在发送前拒绝。`ignore_ansi=true` 时还应为实际控制序列预留缓冲。
-- 普通 I/O、配置、expect 和 close 共享全局 I/O 锁；文件发送期间会排队。关闭一经开始，排队的新普通 I/O/配置会被拒绝。`uart_available` / `uart_clear` 不持有该锁；宿主允许并发或后续任务仍能访问同一服务时，`uart_send_cancel` 可请求取消。
+- `uart_send_file` 轮到执行时才打开文件，按打开时长度发送。准备期间 `send.active=false`，进度保留上次记录。排队和打开文件不计入 `max_duration_ms`。需要在发送期间查进度或请求取消，宿主须允许并发或后续任务仍能访问同一服务。

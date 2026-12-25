@@ -12,7 +12,7 @@ ser2mcp 是一个本地 UART 串口 MCP 服务器，把串口枚举、配置、�
 
 ## 核心能力
 
-- 提供 14 个 `uart_*` 工具，支持多串口、运行时重配置、写后读取和按输出 pattern 编排时序
+- 提供 14 个 `uart_*` 工具，支持多个串口独立并发、运行时重配置、写后读取和按输出 pattern 编排时序
 - 后台持续接收，环形缓冲报告数据覆盖。每条连接保留最近一次非空接收快照，支持按页读取、丢失响应补读和断线排尾
 - 支持 hex、UTF-8 text 和仅用于返回侧的 text-escaped，适配二进制协议与终端日志
 - 通过一次 `uart_send_file` 流式发送本地文件，支持连续 base64、进度查询、估算和取消
@@ -78,14 +78,26 @@ Agent 应以当前 DSH 版本的配置和目录约定为准，完成 stdio MCP �
 | `uart_open` / `uart_configure` / `uart_close` | 打开、运行时重配置和关闭端口 |
 | `uart_write` | 只发送数据，不等待回复 |
 | `uart_read` | 等待输入、续取下一页或按快照 ID 和字节偏移重读 |
-| `uart_exchange` | 在同一 I/O 临界区完成短命令的写入与 idle 收尾读取 |
+| `uart_exchange` | 在同一连接内连续完成写入与 idle 收尾读取 |
 | `uart_expect` | 可选发送数据，并等待输出出现指定 pattern |
 | `uart_expect_send` | 命中 pattern 后立即发送 reply |
 | `uart_available` / `uart_clear` | 查询设备状态、接收快照、溢出与发送进度，或清空缓冲和快照 |
 | `uart_send_estimate` | 无需打开串口，估算文件发送字节数和耗时 |
 | `uart_send_file` / `uart_send_cancel` | 同步阻塞地流式发送本地文件；请求取消仍在进行的传输 |
 
-除 `uart_list_ports` 和 `uart_send_estimate` 外，其余工具都需要 `port`。端口名（如 `COM3`、`/dev/ttyUSB0`）就是句柄。普通 I/O、配置、expect 和 close 共享全局 I/O 锁；文件发送期间这些调用会排队，`uart_available` / `uart_clear` 仍可并发执行。宿主允许并发调用或后续任务仍能访问同一服务时，可用 `uart_send_cancel` 请求取消仍在进行的发送。
+除 `uart_list_ports` 和 `uart_send_estimate` 外，其余工具都需要 `port`。端口名（如 `COM3`、`/dev/ttyUSB0`）就是句柄。
+
+## 多串口并发
+
+同一服务实例内，`COM3` 等待设备启动标记或发送文件时，`COM4` 可以同时收发、配置和关闭。宿主需要支持并发调用。使用当前源码构建的程序，或检查 `initialize` 返回的 `instructions` 是否声明不同串口可独立并行。`Ser2McpResponseV1` 只标识返回结构。避免用多个别名操作同一个物理端口。
+
+| 操作 | 在目标连接上的行为 |
+|---|---|
+| 读取与快照重读、写入、交换、匹配及自动回复、配置、文件发送 | 按实际入队顺序独占执行。交换的写入和读取之间、文件分片之间都不会插入另一笔普通 I/O |
+| `uart_available`、`uart_clear`、`uart_send_cancel` | 绕过队列。清空会丢弃快照和实时未读数据。取消发送只作用于当时的活动文件 |
+| `uart_close` | 先中止本连接的等待者并请求取消活动发送，再等待已提交的驱动操作和读线程退出。回收完成前同名重开返回 `port_closing` |
+
+每次打开都会创建新队列。请求 ID、发送顺序和响应顺序都不能代替实际入队顺序。需要先配置再写入时，先等配置结果并核对。`timeout_ms` 从轮到本次接收并完成可选发送后计时。宿主超时还应预留排队、驱动调用和结果传输时间。各端口仍共享进程资源和 stdio 通道，无法保证硬实时响应。
 
 ## MCP 接口契约
 
@@ -119,14 +131,14 @@ Reasonix 与 ZCode 安装插件后会同时获得这两个 SKILL。Claude Code�
 - `uart_read` / `uart_exchange` 的 `new_data_observed` 表示调用后是否观察到新上行数据；`pending` 表示返回快照中仍有未读缓冲。`pending=false` 不证明设备之后不会继续输出，也不代表命令完成
 - `uart_read` / `uart_exchange` 的 `timeout` 和 `device_error` 可能带空数据，也可能带有部分输出
 - `matched=true` 只证明 pattern 按所选的原始字节/忽略 ANSI 语义在匹配范围内命中，不代表设备事务成功；终端用提示符/输出标记，AT 或无回显 MCU 用状态码/事务标识，二进制协议用帧字段与校验
-- `uart_expect.match_scope="buffer"`（默认）允许历史未读数据参与匹配。使用 `"new"` 时，以取得 I/O 锁后、可选发送前记录的字节位置为起点匹配新数据。对开启输入回显的终端，关闭回显或使用完整 pattern 不连续出现在命令文本中的输出锚点
+- `uart_expect.match_scope="buffer"`（默认）允许历史未读数据参与匹配。使用 `"new"` 时，以轮到本连接执行后、可选发送前记录的字节位置为起点匹配新数据。对开启输入回显的终端，关闭回显或使用完整 pattern 不连续出现在命令文本中的输出锚点
 - pattern 默认按原始字节匹配；彩色终端中可显式设置 `ignore_ansi=true`，让匹配跳过常见 CSI、OSC 等 ANSI 控制序列。该选项不修改原始缓冲或返回数据，二进制协议不要启用
-- 两个 expect 工具都会立即检查一次缓冲（含 `timeout_ms=0`），后续以服务端观察时间为准。超时后才观察到的匹配不会触发回复。若命中后回复写入失败，请检查错误中的已消费、已写入信息和设备状态，避免重复触发
+- 两个 expect 工具在 `timeout_ms=0` 时只检查本次探测开始时已有且仍保留的字节。正超时以服务端观察时间为准。超时后才观察到的匹配不会触发回复。若命中后回复写入失败，请检查错误中的已消费、已写入信息和设备状态，避免重复触发
 - `uart_expect_send.newline` 作用于 `reply`；终端回复可传 `reply_mode="text"` 和 `newline="crlf"`，不需要把行尾嵌入 reply 文本
 - `uart_expect` 默认截取到命中标记末尾。标记可能位于后续页，`matched` 针对完整匹配范围。标记之后的字节留在实时缓冲区
 - 带参数工具的未知字段会报错，不再静默忽略；`buffer_size` 只能在 `uart_open` 时设置，需调整时先关闭再重新打开端口
 - `uart_list_ports` 中相同 USB serial 的多个 COM 项可能是同一芯片的多个串口实例；不能只凭 serial 合并，应按端口名与功能确认
-- `uart_close` 一经开始会拒绝排队的新普通 I/O/配置。旧会话的排队操作不会转移到同名新连接。返回后 `uart_write` 不会隐式重开端口，继续操作必须显式 `uart_open`
+- 旧请求不会自动转入同名新连接。`uart_close` 返回 `closed=true` 后，须显式调用 `uart_open` 才能继续使用该端口
 - `overflow_delta > 0` 表示环形缓冲已有数据被覆盖，当前读取结果存在缺口
 - `uart_send_file` 的 overflow 是返回时快照；返回后用 `uart_available` / `uart_read` 再确认最新 `overflow_total`，0 不代表最终无溢出
 - `uart_send_file` 默认同步阻塞至结束；长传输或宿主并发能力未知时，默认根据估算与宿主调用超时显式设置 `max_duration_ms`，达到时限后在检查点返回 `reason="duration_limit"`
@@ -155,15 +167,17 @@ Reasonix 与 ZCode 安装插件后会同时获得这两个 SKILL。Claude Code�
 
 ## 取消、连接与发送进度
 
-- 当前源码在文件准备前绑定端口连接，获得 I/O 锁后再次核对。关闭并重开同名端口不会把准备中或排队的文件发送转移给新连接。`uart_send_cancel` 只针对已经开始的传输。
+- `uart_send_file` 先绑定连接并排队，轮到它时才打开源文件。文件准备期间 `send.active=false`，保留上一笔进度。`max_duration_ms` 不含排队和打开时间。用 `expected_raw_bytes` 核对排队期间文件长度是否改变。
 - 收到 MCP `notifications/cancelled` 会中止相应请求的排队、输入等待和未触发的自动回复。`uart_close` 也会唤醒该端口正在等待的请求。已提交的驱动写入无法撤回，正在发送的文件会在检查点退出。客户端超时不保证服务端收到取消，取消后也可能收不到结果。先核对设备状态，避免重复发送。
 - `uart_expect` 和 `uart_expect_send` 在发送前检查模式长度，解码后必须为 `1..=min(65536, buffer_size)` 字节。忽略 ANSI 匹配时，实际输出还可能包含额外的控制字节。
 - 所有工具执行错误都包含 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks` 和 `snapshot`。无对应信息的字段会返回 null。例如 `uart_exchange` 的 `stage="read", written=2` 表明驱动已接受 2 字节，读阶段失败。写入量不等于对端确认量。缺少工具结果时不要自行推测进度。
 - 发送稳定文件时，建议把 `uart_send_estimate.file_size` 传入 `uart_send_file.expected_raw_bytes`，包括 base64 模式。打开时长度不符会在发送前拒绝。发送范围限于本次打开时的原始长度，提前 EOF 或检查时发现长度变化会报错。`stage="prepare"` 时上一次进度保持不变，传输中失败时 `written` 和 `chunks` 记录累计输出量与已刷新片数。等长改写仍需靠对端哈希发现。板端若按长度接收，先安排接收超时与终端恢复。
 
+在 Rust 异步应用中可用 `open_configured`、`available_async`、`clear_async` 和 `close_cancellable`，把同步驱动、状态采样与回收移出 Tokio 工作线程。`open`、`available` 和 `clear` 仍是同步方法。
+
 Rust 调用方通过 `manager.request(port, cancel)?` 取得一次性的 `PortRequest`，再调用其读写、匹配、配置或发送方法。用 `page_size(PageSize::try_from(n)?)` 设置页大小，用 `read_snapshot(id, offset)` 重读。无需取消时可传 `Default::default()`。示例见 [loopback](examples/loopback.rs)。
 
-`scripts/mcp_cli.py` 的接收动作可以设置 `"follow_pages": true`，例如 `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`。默认只打印一页。开启后在同一进程内按偏移读至这次快照末尾，每页一行 JSON，续页标为 `uart_read`。不会追读下一批实时数据。每页单独计时，工具失败或分页异常会中止后续动作。请与声明 `Ser2McpResponseV1` 的服务配套使用。
+`scripts/mcp_cli.py` 按列表顺序逐一执行动作。要让多个端口并行，请使用支持并发请求的 MCP 客户端。辅助脚本的接收动作可以设置 `"follow_pages": true`，例如 `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`。默认只打印一页。开启后在同一进程内按偏移读至这次快照末尾，每页一行 JSON，续页标为 `uart_read`。不会追读下一批实时数据。每页单独计时，工具失败或分页异常会中止后续动作。请与声明 `Ser2McpResponseV1` 的服务配套使用。
 
 新版辅助客户端在第一条动作前检查本次所需工具的契约。与旧服务不匹配、协议错误、工具错误、分页异常或客户端超时都会停止后续动作并退出 1。客户端超时会尝试发送 MCP 取消通知。正常返回的 `reason="timeout"`、`reason="device_error"` 或 `matched=false` 仍会继续序列。对就绪标记有依赖的写入须先在调用方检查匹配结果。
 

@@ -92,7 +92,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 | `max_duration_ms` | 可选自动止损时限，默认不限制。长传输或宿主并发能力未知时默认显式设置；达到后在检查点返回部分进度。 |
 | `baudrate` | 只用于估算，默认 115200；应与实际串口波特率一致。 |
 
-耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + est_chunks × gap_ms`。`max_duration_ms` 从进入发送循环开始计时，排队时间另计。发送在分片或间隔检查点停止，无法强制打断阻塞中的写入或 flush。最后一片写完后的等待也可能触发 `duration_limit`。
+耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + est_chunks × gap_ms`。`max_duration_ms` 从进入发送循环开始计时。宿主超时还要另外预留排队、打开文件和返回时间。发送在分片或间隔检查点停止，无法强制打断阻塞中的文件读取、写入或 flush。最后一片写完后的等待也可能触发 `duration_limit`。
 
 理论参考：1 MiB @ 115200 时，text 下限约 91 秒，base64 约 123 秒，均未计 flush、调度和 `gap_ms` 开销。以 `uart_send_estimate` 的当前结果为准。
 
@@ -100,7 +100,10 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 ## 文件变化、重连与取消
 
-- 先检查参数并绑定本次端口连接，再打开文件，最后在取得 I/O 锁时核对连接。连接关闭或同名重开会中止旧请求。`uart_send_cancel` 只作用于活动传输，尚在准备或排队的请求请使用宿主的 MCP 请求取消。被中止的准备或排队不会覆盖上一次发送进度。
+- 每次打开端口都有独立的先进先出队列（FIFO）。`uart_send_file` 与同一连接的读取及重读、写入、交换、两种匹配和配置互斥。按参数验证后实际入队的顺序执行。请求 ID、发送或返回顺序都不能保证设备事务顺序，先等待上一动作完成并核对结果。
+- 请求绑定本次连接，轮到它执行才打开源文件。准备时 `send.active=false`，保留上次进度。用宿主的 MCP 请求取消可立即退出排队或准备，即使后台打开稍后才返回，也不会开始发送。文件在排队期间可能变化，传入估算时的 `expected_raw_bytes` 核对长度。
+- `uart_available`、`uart_clear` 和 `uart_send_cancel` 绕过队列，只作用于目标连接。`uart_send_cancel` 只请求中止当时的活动发送。若本次请求仍在排队，它可能取消同一端口上另一任务的发送。先核对任务归属。
+- `uart_close` 先中止本连接排队、准备和输入等待，请求取消活动发送，再等待收尾。活动传输中已经开始的系统调用返回后才能释放队列。同名重开时旧任务不会转到新连接。等 `closed=true` 后再重开，回收期间重开返回 `port_closing`。
 - 即使不传 `expected_raw_bytes`，发送也以本次打开文件时的原始长度为上限。首片前复核长度，提前 EOF 或在结尾发现长度变化会报错，不发送新增字节。长度相同的内容改写可能无法发现，始终核对对端长度和解码后哈希。
 - 先按 `error.code` 判断原因。`file_access` 表示源文件无法读取，`file_changed` 表示长度不符，`file_read_failed` 表示读取失败，`estimate_overflow` 表示估算结果无法表示。`stage="prepare"` 或 `stage="file_open"` 时还未进入发送，`uart_available.send` 可能仍是上一次记录。`file_read`、`write`、`flush` 分别表示读取、写入和刷新阶段。`error.written` 是累计已接受的输出字节，`error.chunks` 为已刷新分片数，尚无进度时为 null。
 - 已启动板端接收器时，哪怕本次写入量为零也要先确认接收器退出。中止、短收或文件变化可能使 `dd` 继续等待。优先预设板端接收超时及 tty 恢复流程，未确认退出前不要在同一端口追加命令或重发。
@@ -117,7 +120,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 - `chunks` 只统计完整写入并成功 flush 的输出分片。
 - `overflow_delta` / `overflow_total`：从发送开始到生成返回时，读线程已观察到的上行环形缓冲覆盖快照。串口驱动或线路中的尾部字节可能在返回后继续推高计数；即使返回 0，也要用随后的 `uart_available` / `uart_read` 获取最新 `overflow_total`。这些字段不是下行传输完整性证明。
 
-发送期间服务端允许用 `uart_available` 查看 `send.active`、`sent_bytes`、`total_bytes`、`chunks` 和 `last_reason`，也允许 `uart_send_cancel` 请求取消；宿主必须支持并发调用，或在前一次会话/任务停止等待后仍能访问同一 ser2mcp 服务。严格串行且持续等待当前调用的宿主无法同时发出取消，此时长传输必须依赖事前估算和显式 `max_duration_ms`。普通 I/O、配置和 expect 调用仍会等待全局 I/O 锁。
+检查 `initialize` 返回的 `instructions` 或 `tools/list` 中 `uart_send_file` 的描述，确认明确支持独立端口并行。`Ser2McpResponseV1` 只标识返回结构。确认支持后，在同一服务实例中可让 A 发送文件、B 同时交互或发送另一个文件。避免并发使用同一物理端口的多个别名。宿主须支持并发调用，调度和驱动仍可能造成延迟。用目标端口的 `uart_available` 查看 `send.active`、`sent_bytes`、`total_bytes`、`chunks` 和 `last_reason`。严格串行且持续等待当前调用的宿主无法同时查询或取消，长传输应事前估算并显式设置 `max_duration_ms`。宿主停止等待后，若还能访问同一服务，先查进度再决定是否取消。
 
 ## 对端接收示例
 

@@ -60,6 +60,18 @@
 - 十六进制每组可带 `0x` 或 `0X` 前缀，组内必须是偶数位。空格、制表符、CR、LF、逗号和分号可分隔分组。`0x41,4243;0X44` 有效。`0x1 0x2`、`0x` 或仅分隔符均无效。
 - `pattern` 解码后长度为 `1..=min(65536, buffer_size)`。`ignore_ansi` 不改变返回的原始字节。`pattern` 回显最多显示输入前 256 个 UTF-8 字节，`pattern_truncated` 标记截短，`pattern_bytes` 是完整模式的解码长度。
 
+## 多端口并发与关闭
+
+先检查 `initialize` 返回的 `instructions` 是否明确说明不同串口可独立并行。`Ser2McpResponseV1` 只标识返回结构。每次成功打开端口都会建立独立的先进先出队列（FIFO）。同一服务实例内，宿主支持并发调用时，A 等待匹配或发送文件期间，B 可以独立收发。避免通过多个别名同时操作同一物理端口。调度和驱动延迟仍会影响响应时间。
+
+- `uart_read`（含快照重读）、`uart_write`、`uart_exchange`、`uart_expect`、`uart_expect_send`、`uart_configure` 和 `uart_send_file` 每次独占目标连接。顺序取决于参数验证后实际入队的先后，不能从请求 ID、发送或返回顺序推断。有依赖的动作应先等待前一步返回并核对结果。
+- `uart_open` 在初始化时占用端口名，重复打开返回 `port_already_open`。打开成功前 `uart_available.open=false`，需要等打开请求返回。准备阶段取消的打开不会注册连接，已经提交的系统调用需要自行结束。
+- `uart_expect` 和 `uart_expect_send` 的 `timeout_ms=0` 只探测一次，最多匹配到探测开始时的写入位置。后台扫描排队期间新到的字节不能补全本次标记。已被覆盖或清空的字节无法恢复。
+- `uart_send_file` 轮到本连接后才打开源文件，按打开时的长度发送。准备期间 `send.active=false`，保留上次进度。排队和打开文件均不计入 `max_duration_ms`。取消原 MCP 请求可立即退出排队或准备，后台打开即使稍后才返回也不会提交写入。
+- `uart_available`、`uart_clear` 和 `uart_send_cancel` 绕过队列，只作用于指定连接。清空会丢弃实时未读数据和快照。取消发送只针对当前活动传输。若要取消排队的任务，请用它的 MCP 请求 ID 发送 `notifications/cancelled`。
+- `uart_close` 先中止目标连接上的排队、文件准备和输入等待，并请求取消活动发送，再等候收尾释放。已进入活动 I/O 的阻塞系统调用必须返回后才能让出队列。关闭期间拒绝新的普通 I/O 和配置，同名重开会建立新队列，旧任务不会转入新连接。
+- 若在移除连接前取消关闭，原连接仍可使用，已中止的旧请求不会恢复。移除后将完成回收，此时 `uart_available.open=false`，名字可能仍被占用。等待 `closed=true` 后再重开，回收中重开返回 `port_closing`。已提交的驱动写入不能撤回，配置可能部分生效，先核对进度与状态。
+
 ## 成功结果
 
 下表使用 `structuredContent.result` 内的字段名。完整字段类型、可空性与必填项见正在运行程序的 `tools/list`。

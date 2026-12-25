@@ -14,6 +14,12 @@ const CLOSED: &str = "COM_SER2MCP_NONEXISTENT";
 async fn e2e_tool_registration_matches_shipped_skills() {
     let client = connect().await.expect("连接 ser2mcp 失败");
 
+    // 响应结构与并发能力独立。宿主可通过 initialize 或工具描述确认运行中的实现。
+    let info = client.peer_info().expect("缺少服务初始化结果");
+    let instructions = info.instructions.as_deref().expect("缺少初始化说明");
+    assert!(instructions.contains("不同串口可独立并行"));
+    assert!(instructions.contains("实际入队顺序"));
+
     // 1. 工具注册：应包含全部 14 个工具
     let tools = client
         .list_tools(Default::default())
@@ -48,6 +54,8 @@ async fn e2e_tool_registration_matches_shipped_skills() {
         include_str!("../skills/ser2mcp-usage/SKILL.md"),
         include_str!("../skills/ser2mcp-file-transfer/SKILL.md"),
     ] {
+        assert!(skill.contains("`initialize`") && skill.contains("`instructions`"));
+        assert!(skill.contains("实际入队") && skill.contains("`port_closing`"));
         let table = skill
             .split_once("## 完整参数清单")
             .unwrap()
@@ -125,6 +133,12 @@ async fn e2e_tool_registration_matches_shipped_skills() {
         .iter()
         .find(|t| t.name == "uart_send_file")
         .unwrap();
+    assert!(
+        file.description
+            .as_deref()
+            .unwrap()
+            .contains("其他串口可并行")
+    );
     assert_eq!(
         file.input_schema["properties"]["expected_raw_bytes"]["minimum"].as_f64(),
         Some(0.0)
