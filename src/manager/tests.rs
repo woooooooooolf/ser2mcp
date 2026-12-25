@@ -3,6 +3,7 @@ use super::*;
 
 mod blocking;
 mod concurrency;
+mod lifecycle;
 mod reception;
 
 fn request(m: &SerialManager) -> PortRequest<'_> {
@@ -10,7 +11,7 @@ fn request(m: &SerialManager) -> PortRequest<'_> {
 }
 
 async fn hold_queue(m: &SerialManager, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
-    let io = m.ports.lock().unwrap()[name].session.io.clone();
+    let io = m.registry.lock().unwrap().active[name].session.io.clone();
     io.lock_owned().await
 }
 
@@ -530,7 +531,7 @@ async fn cancelled_active_file_preserves_progress_without_reading_next_chunk() {
 fn cancellation_after_short_write_prevents_the_next_driver_call() {
     let m = SerialManager::new();
     let (sent, _) = attach(&m, Behavior::ShortThenError);
-    let handle = m.ports.lock().unwrap()["mock"].port.clone();
+    let handle = m.registry.lock().unwrap().active["mock"].port.clone();
     let token = CancellationToken::new();
     let req = m.request("mock", token.clone()).unwrap();
     let error = write_locked(&handle, b"ABCDE", || {
@@ -752,7 +753,7 @@ async fn optional_discard_failure_remains_visible_only_in_its_own_session() {
             .unwrap()
             .contains("mock discard failed")
     );
-    let port = manager.ports.lock().unwrap()["mock"].port.clone();
+    let port = manager.registry.lock().unwrap().active["mock"].port.clone();
     assert!(session::discard_input(port.lock().unwrap().as_ref(), false).is_none());
     drop(port);
     manager.close("mock").await.unwrap();

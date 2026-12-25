@@ -349,7 +349,10 @@ async fn cancellation_and_clear_observe_delivery_commit_order() {
     rx.push(b"12345");
     let mut first = page(&m, 1).read(0, 1, 0).await.unwrap().page;
     rx.push(b"6");
-    let delivery = m.ports.lock().unwrap()["mock"].state.delivery.clone();
+    let delivery = m.registry.lock().unwrap().active["mock"]
+        .state
+        .delivery
+        .clone();
 
     assert_eq!(m.available("mock").buffered_bytes, 5);
     let cancel = CancellationToken::new();

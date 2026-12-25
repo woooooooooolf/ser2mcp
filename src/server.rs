@@ -176,12 +176,13 @@ impl Ser2Mcp {
     async fn uart_open(
         self,
         args: OpenArgs,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> ToolResult<manager::AvailableInfo> {
         let config = args.config()?;
         let opened = self
             .manager
-            .open_configured(&args.port, config, args.discard_on_open)?;
+            .open_configured(&args.port, config, args.discard_on_open, cancel)
+            .await?;
         tracing::info!(port=%args.port,baudrate=args.baudrate.0,"串口已打开");
         Ok(opened)
     }
@@ -315,20 +316,21 @@ impl Ser2Mcp {
         args: PortArgs,
         _: CancellationToken,
     ) -> ToolResult<manager::AvailableInfo> {
-        Ok(self.manager.available(&args.port))
+        self.manager.available_async(&args.port).await
     }
 
     async fn uart_clear(self, args: PortArgs, cancel: CancellationToken) -> ToolResult<Cleared> {
-        let cleared = self.manager.request(&args.port, cancel)?.clear()?;
+        let cleared = self
+            .manager
+            .request(&args.port, cancel)?
+            .clear_async()
+            .await?;
         Ok(Cleared { cleared })
     }
 
     async fn uart_close(self, args: PortArgs, cancel: CancellationToken) -> ToolResult<Closed> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled()=>Err(IoError::new(ErrorCode::Cancelled,ErrorStage::Close,"关闭请求已取消")),
-            result = self.manager.close(&args.port)=>result.map(|()|Closed{closed:true}),
-        }
+        self.manager.close_cancellable(&args.port, cancel).await?;
+        Ok(Closed { closed: true })
     }
 
     async fn uart_send_estimate(

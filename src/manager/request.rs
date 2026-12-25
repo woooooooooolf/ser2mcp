@@ -20,13 +20,18 @@ pub(super) struct RequestControl {
 
 impl SerialManager {
     /// 在访问文件或排队前绑定当前连接。无需外部取消时可传入 Default::default()。
-    pub fn request<'a>(
-        &'a self,
-        name: &'a str,
+    pub fn request(
+        &self,
+        name: &str,
         cancel: CancellationToken,
-    ) -> Result<PortRequest<'a>, IoError> {
-        let ports = self.ports.lock().unwrap();
-        let active = ports.get(name).ok_or_else(|| not_open(name))?;
+    ) -> Result<PortRequest<'_>, IoError> {
+        // 外层 Future 被丢弃时只取消本次操作，不影响共用父令牌的其它调用。
+        let cancel = cancel.child_token();
+        let ports = self.registry.lock().unwrap();
+        let active = ports
+            .active
+            .get(name)
+            .ok_or_else(|| ports.unavailable(name))?;
         active.ensure_io_allowed()?;
         let control = RequestControl {
             name: name.to_owned(),
@@ -34,8 +39,7 @@ impl SerialManager {
             interrupt: active.interrupt.clone(),
             status: active.state.read_error.clone(),
             page_size: PageSize::default(),
-            // 阻塞操作的外层 Future 被丢弃时只取消本次操作，不影响共用父令牌的其它调用。
-            cancel: cancel.child_token(),
+            cancel,
         };
         drop(ports);
         control.check()?;
@@ -183,8 +187,11 @@ impl PortRequest<'_> {
         select: impl FnOnce(&ActivePort) -> T,
     ) -> Result<T, IoError> {
         let name = self.control.name.as_str();
-        let ports = self.manager.ports.lock().unwrap();
-        let active = ports.get(name).ok_or_else(|| not_open(name))?;
+        let ports = self.manager.registry.lock().unwrap();
+        let active = ports
+            .active
+            .get(name)
+            .ok_or_else(|| ports.unavailable(name))?;
         if !Arc::ptr_eq(&self.control.session, &active.session) {
             return Err(session_changed(name));
         }
@@ -223,24 +230,18 @@ impl PortRequest<'_> {
 
     /// 并发清空实时未读数据与快照。临近提交时复核取消，返回丢弃的逻辑未读字节数。
     pub fn clear(self) -> Result<usize, IoError> {
-        let (delivery, ring) = self
-            .with_active(|active| (active.state.delivery.clone(), active.state.buffer.clone()))?;
-        delivery
-            .lock()
-            .unwrap()
-            .clear(&ring, || self.control.stopped())
-            .ok_or_else(|| {
-                let code = if self.control.cancel.is_cancelled() {
-                    ErrorCode::Cancelled
-                } else {
-                    ErrorCode::PortClosing
-                };
-                IoError::new(
-                    code,
-                    ErrorStage::Clear,
-                    "请求取消或连接关闭，保留缓冲与快照",
-                )
-            })
+        let state = self.with_active(|active| active.state.clone())?;
+        state.clear(&self.control)
+    }
+
+    /// 异步清空，不在运行时工作线程等待匹配扫描释放交付锁。
+    pub async fn clear_async(self) -> Result<usize, IoError> {
+        let state = self.with_active(|active| active.state.clone())?;
+        let control = self.control;
+        let abort = control.cancel.clone().drop_guard();
+        let cleared = blocking(ErrorStage::Clear, move || state.clear(&control)).await;
+        abort.disarm();
+        cleared
     }
 
     /// 只写不等回复，保留短写和刷新失败的进度。
@@ -254,5 +255,26 @@ impl PortRequest<'_> {
             })
             .await?;
         Ok(written)
+    }
+}
+
+impl PortState {
+    fn clear(&self, control: &RequestControl) -> Result<usize, IoError> {
+        self.delivery
+            .lock()
+            .unwrap()
+            .clear(&self.buffer, || control.stopped())
+            .ok_or_else(|| {
+                let code = if control.cancel.is_cancelled() {
+                    ErrorCode::Cancelled
+                } else {
+                    ErrorCode::PortClosing
+                };
+                IoError::new(
+                    code,
+                    ErrorStage::Clear,
+                    "请求取消或连接关闭，保留缓冲与快照",
+                )
+            })
     }
 }

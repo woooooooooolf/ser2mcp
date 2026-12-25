@@ -26,7 +26,7 @@ async fn other_port_progresses() {
                     .configure(Some(9600), None, None, None, None, None)
                     .await
                     .unwrap(),
-                BlockAt::ShortWrite => unreachable!(),
+                BlockAt::ShortWrite | BlockAt::Retire => unreachable!(),
             }
         });
         bounded(a.entered).await.unwrap();

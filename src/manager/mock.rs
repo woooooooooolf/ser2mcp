@@ -10,6 +10,7 @@ pub(crate) enum BlockAt {
     Query,
     SetBaud,
     ShortWrite,
+    Retire,
 }
 
 pub(crate) struct BlockedPort {
@@ -67,6 +68,12 @@ impl FakePort {
             );
         }
         true
+    }
+}
+
+impl Drop for FakePort {
+    fn drop(&mut self) {
+        self.pause(BlockAt::Retire);
     }
 }
 
@@ -355,7 +362,7 @@ fn attach_inner(
         delivery: Default::default(),
         send: Arc::new(SendState::new()),
     };
-    m.ports.lock().unwrap().insert(
+    m.registry.lock().unwrap().active.insert(
         name.into(),
         ActivePort {
             port: Arc::new(Mutex::new(Box::new(fp))),
@@ -369,14 +376,17 @@ fn attach_inner(
 }
 
 pub(crate) fn disconnect(m: &SerialManager, name: &str) {
-    let status = m.ports.lock().unwrap()[name].state.read_error.clone();
+    let status = m.registry.lock().unwrap().active[name]
+        .state
+        .read_error
+        .clone();
     status.fail("mock disconnected".into());
 }
 
 // 仅供内存 MCP 测试确认请求已绑定，避免靠 sleep 猜测调度。
 pub(crate) async fn wait_for_requests(m: &SerialManager, number: usize) {
     loop {
-        let count = Arc::strong_count(&m.ports.lock().unwrap()["mock"].session);
+        let count = Arc::strong_count(&m.registry.lock().unwrap().active["mock"].session);
         if count == number + 1 {
             return;
         }

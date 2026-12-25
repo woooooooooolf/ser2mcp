@@ -82,8 +82,8 @@ async fn delayed_status_sampling_never_holds_the_registry_or_a_driver() {
     attach(&m, Behavior::Normal);
     let (other, _) = attach_named(&m, "other", Behavior::Normal, 64);
     let (delivery, port) = {
-        let ports = m.ports.lock().unwrap();
-        let active = &ports["mock"];
+        let ports = m.registry.lock().unwrap();
+        let active = &ports.active["mock"];
         (active.state.delivery.clone(), Arc::downgrade(&active.port))
     };
     // 用独立线程占住交付锁，模拟 A 正在扫描较长的上行缓冲。
@@ -98,9 +98,9 @@ async fn delayed_status_sampling_never_holds_the_registry_or_a_driver() {
     ready.await.unwrap();
     let before = Arc::strong_count(&delivery);
     let observer = m.clone();
-    let status = tokio::task::spawn_blocking(move || observer.available("mock"));
+    let status = tokio::spawn(async move { observer.available_async("mock").await.unwrap() });
     timeout(Duration::from_secs(2), async {
-        while Arc::strong_count(&delivery) == before || m.ports.try_lock().is_err() {
+        while Arc::strong_count(&delivery) == before || m.registry.try_lock().is_err() {
             tokio::task::yield_now().await;
         }
         m.request("other", Default::default())
@@ -130,7 +130,7 @@ async fn close_claim_blocks_consumption_and_reply_before_waking_waiters() {
     poll_pending(pending.as_mut()).await;
     let before = request(&m);
     // 精确停在 close 已经发布计数，尚未在表外通知旧令牌的窗口。
-    let session = m.ports.lock().unwrap()["mock"].session.clone();
+    let session = m.registry.lock().unwrap().active["mock"].session.clone();
     session.closing.store(1, Ordering::SeqCst);
     rx.push(b"READY");
     assert!(before.control.stopped());
@@ -210,4 +210,31 @@ async fn cancelling_active_file_does_not_cancel_the_next_file_in_the_same_queue(
     assert_eq!((final_state.sent_bytes, final_state.chunks), (2, 1));
     assert_eq!(final_state.last_reason.as_deref(), Some("completed"));
     assert_eq!(*sent.lock().unwrap(), [1, 3, 4]);
+}
+
+#[tokio::test]
+async fn abandoned_clear_cannot_discard_bytes_after_the_delivery_lock_is_released() {
+    let m = Arc::new(SerialManager::new());
+    let (_, rx) = attach(&m, Behavior::Normal);
+    rx.push(b"KEEP");
+    let delivery = m.state("mock").unwrap().delivery;
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let held = delivery.clone();
+    let holder = std::thread::spawn(move || {
+        let _lock = held.lock().unwrap();
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    ready.await.unwrap();
+    let baseline = Arc::strong_count(&delivery);
+    let owner = m.clone();
+    let clear = tokio::spawn(async move { request(&owner).clear_async().await });
+    mock::wait_until(|| Arc::strong_count(&delivery) > baseline).await;
+    clear.abort();
+    assert!(clear.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    mock::wait_until(|| Arc::strong_count(&delivery) == baseline - 1).await;
+    assert_eq!(rx.take_all().0, b"KEEP");
 }

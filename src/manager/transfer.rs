@@ -375,10 +375,11 @@ impl SerialManager {
     /// 请求中止当前 `uart_send_file` 传输（无传输时为 no-op）。
     /// 返回调用前的进度快照，供调用方判断是否真的中止了传输。
     pub fn cancel_send(&self, port_name: &str) -> Result<SendProgress, IoError> {
-        let ports = self.ports.lock().unwrap();
+        let ports = self.registry.lock().unwrap();
         let active = ports
+            .active
             .get(port_name)
-            .ok_or_else(|| not_open(port_name).at(ErrorStage::Cancel))?;
+            .ok_or_else(|| ports.unavailable(port_name).at(ErrorStage::Cancel))?;
         let snap = active.state.send.snapshot();
         if snap.active {
             active.state.send.cancel();
@@ -477,7 +478,10 @@ mod tests {
         for chunk in [None, Some(Ok(vec![1]))] {
             let m = SerialManager::new();
             let (sent, _) = attach(&m, Behavior::Normal);
-            let status = m.ports.lock().unwrap()["mock"].state.read_error.clone();
+            let status = m.registry.lock().unwrap().active["mock"]
+                .state
+                .read_error
+                .clone();
             let chunks = std::iter::from_fn(move || {
                 status.fail("mock disconnected".into());
                 chunk.clone()

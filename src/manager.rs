@@ -249,7 +249,7 @@ pub enum ExpectReason {
 }
 
 /// 运行时状态快照（`uart_available` 返回值）。
-#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AvailableInfo {
     /// 串口是否已打开。
@@ -439,10 +439,17 @@ impl ActivePort {
     }
 }
 
-/// 串口管理器。
+/// 同名连接的注册与回收在一张表内交接。驱动初始化和析构期间只保留名字。
+#[derive(Default)]
+struct Registry {
+    active: HashMap<String, ActivePort>,
+    transitions: HashMap<String, session::Transition>,
+}
+
+/// 串口管理器。端口表只用于按名称查找、绑定及发布连接。
 #[derive(Default)]
 pub struct SerialManager {
-    ports: Mutex<HashMap<String, ActivePort>>,
+    registry: Arc<Mutex<Registry>>,
 }
 
 impl SerialManager {
@@ -484,47 +491,51 @@ impl SerialManager {
             .collect())
     }
 
-    /// 运行状态快照。
-    pub fn available(&self, port_name: &str) -> AvailableInfo {
-        let state = self
-            .ports
+    fn state(&self, name: &str) -> Option<PortState> {
+        self.registry
             .lock()
             .unwrap()
-            .get(port_name)
-            .map(|p| p.state.clone());
-        match state {
-            None => AvailableInfo {
-                open: false,
-                input_discarded: None,
-                discard_error: None,
-                port: None,
-                baudrate: None,
-                data_bits: None,
-                parity: None,
-                stop_bits: None,
-                flow_control: None,
-                read_timeout_ms: None,
-                buffer_size: None,
-                snapshot: None,
-                buffered_bytes: 0,
-                pending: false,
-                overflow_total: 0,
-                read_error: None,
-                draining: false,
-                send: SendProgress::default(),
-            },
-            Some(state) => state.snapshot(),
-        }
+            .active
+            .get(name)
+            .map(|port| port.state.clone())
+    }
+
+    /// 同步查询当前连接。不会等待串口驱动或普通 I/O 队列。
+    pub fn available(&self, port_name: &str) -> AvailableInfo {
+        self.state(port_name)
+            .map(|state| state.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// 在分派任务之前绑定本代状态，避免慢查询在同名重开之后才查表。
+    pub async fn available_async(&self, name: &str) -> Result<AvailableInfo, IoError> {
+        let Some(state) = self.state(name) else {
+            return Ok(AvailableInfo::default());
+        };
+        blocking(ErrorStage::Snapshot, move || Ok(state.snapshot())).await
     }
 }
 
-fn not_open(name: &str) -> IoError {
-    IoError::new(
-        ErrorCode::PortNotOpen,
-        ErrorStage::Prepare,
-        format!("端口 {name} 未打开，请先调用 uart_open"),
-    )
-    .with_field("port")
+impl Registry {
+    fn unavailable(&self, name: &str) -> IoError {
+        if matches!(
+            self.transitions.get(name),
+            Some(session::Transition::Closing)
+        ) {
+            return IoError::new(
+                ErrorCode::PortClosing,
+                ErrorStage::Prepare,
+                format!("端口 {name} 正在回收，请等待关闭完成"),
+            )
+            .with_field("port");
+        }
+        let message = if self.transitions.contains_key(name) {
+            format!("端口 {name} 正在打开，请等待 uart_open 完成")
+        } else {
+            format!("端口 {name} 未打开，请先调用 uart_open")
+        };
+        IoError::new(ErrorCode::PortNotOpen, ErrorStage::Prepare, message).with_field("port")
+    }
 }
 
 fn session_changed(name: &str) -> IoError {

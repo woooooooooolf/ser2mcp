@@ -1,5 +1,70 @@
 //! 端口的打开、重配置和关闭。驱动操作期间避免持有全局端口表锁。
 use super::*;
+use std::sync::Weak;
+
+#[derive(Clone, Copy)]
+pub(super) enum Transition {
+    Opening,
+    Closing,
+}
+
+/// 只占用名字，不把表锁带入 open、读线程启动、join 或驱动析构。
+/// 无论驱动失败、任务取消还是异常退出，释放的总是本次占用。
+struct Reservation {
+    registry: Weak<Mutex<Registry>>,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(registry) = self.registry.upgrade()
+        {
+            registry.lock().unwrap().transitions.remove(&self.name);
+        }
+    }
+}
+
+impl Reservation {
+    fn new(
+        manager: &SerialManager,
+        registry: &mut Registry,
+        name: &str,
+        phase: Transition,
+    ) -> Self {
+        let old = registry.transitions.insert(name.to_owned(), phase);
+        debug_assert!(old.is_none());
+        Self {
+            registry: Arc::downgrade(&manager.registry),
+            name: name.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn open(
+        mut self,
+        cancel: &CancellationToken,
+        prepare: impl FnOnce(&str, &CancellationToken) -> Result<ActivePort, IoError>,
+    ) -> Result<AvailableInfo, IoError> {
+        check_open(cancel)?;
+        let active = prepare(&self.name, cancel)?;
+        let opened = active.state.snapshot();
+        let registry = self.registry.upgrade().ok_or_else(open_cancelled)?;
+        let mut table = registry.lock().unwrap();
+        // 只有这里能发布连接。准备期间取消的请求在阻塞线程回收全部资源。
+        check_open(cancel)?;
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            table.active.entry(self.name.clone())
+        else {
+            return Err(already_open(&self.name));
+        };
+        entry.insert(active);
+        table.transitions.remove(&self.name);
+        self.armed = false;
+        Ok(opened)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct PortConfigPatch {
@@ -117,97 +182,156 @@ impl SerialManager {
         buffer_size: usize,
         discard_on_open: bool,
     ) -> Result<(), IoError> {
-        self.open_configured(
-            port_name,
-            PortConfig {
-                baudrate,
-                data_bits,
-                parity,
-                stop_bits,
-                flow_control,
-                read_timeout_ms,
-                buffer_size,
-            },
-            discard_on_open,
-        )
-        .map(drop)
+        let config = PortConfig {
+            baudrate,
+            data_bits,
+            parity,
+            stop_bits,
+            flow_control,
+            read_timeout_ms,
+            buffer_size,
+        };
+        self.reserve_open(port_name)?
+            .open(&CancellationToken::new(), |name, cancel| {
+                prepare_port(name, config, discard_on_open, cancel)
+            })
+            .map(drop)
     }
 
-    pub(crate) fn open_configured(
+    fn reserve_open(&self, name: &str) -> Result<Reservation, IoError> {
+        let mut table = self.registry.lock().unwrap();
+        match table.transitions.get(name) {
+            Some(Transition::Opening) => {
+                return Err(IoError::new(
+                    ErrorCode::PortAlreadyOpen,
+                    ErrorStage::Open,
+                    format!("端口 {name} 正在打开"),
+                )
+                .with_field("port"));
+            }
+            Some(Transition::Closing) => return Err(table.unavailable(name).at(ErrorStage::Open)),
+            None => {}
+        }
+        if let Some(active) = table.active.get(name) {
+            active
+                .ensure_io_allowed()
+                .map_err(|e| e.at(ErrorStage::Open))?;
+            return Err(already_open(name));
+        }
+        Ok(Reservation::new(
+            self,
+            &mut table,
+            name,
+            Transition::Opening,
+        ))
+    }
+
+    /// 异步打开指定配置的串口。准备期间取消不会注册连接，驱动调用需自行返回。
+    pub async fn open_configured(
         &self,
-        port_name: &str,
+        name: &str,
         config: PortConfig,
         discard_on_open: bool,
+        cancel: CancellationToken,
     ) -> Result<AvailableInfo, IoError> {
-        // 同一端口重复打开会报错，避免误覆盖其它会话。
-        if self.ports.lock().unwrap().contains_key(port_name) {
-            return Err(already_open(port_name));
-        }
+        self.open_with(name, cancel, move |name, cancel| {
+            prepare_port(name, config, discard_on_open, cancel)
+        })
+        .await
+    }
 
-        let builder = serialport::new(port_name, config.baudrate);
-        // 用 open_native() 拿到具体端口类型（TTYPort/COMPort），
-        // 以便为事件驱动/非阻塞读线程提供底层 fd/句柄。
-        let native = builder
-            .data_bits(config.data_bits)
-            .parity(config.parity)
-            .stop_bits(config.stop_bits)
-            .flow_control(config.flow_control)
-            .timeout(Duration::from_millis(config.read_timeout_ms))
-            .open_native()
-            .map_err(|e| {
-                IoError::new(
-                    ErrorCode::OpenFailed,
-                    ErrorStage::Open,
-                    format!("打开 {port_name} 失败: {e}"),
-                )
-            })?;
+    pub(super) async fn open_with(
+        &self,
+        name: &str,
+        cancel: CancellationToken,
+        prepare: impl FnOnce(&str, &CancellationToken) -> Result<ActivePort, IoError> + Send + 'static,
+    ) -> Result<AvailableInfo, IoError> {
+        let slot = self.reserve_open(name)?;
+        let token = cancel.child_token();
+        let abort = token.clone().drop_guard();
+        let result = blocking(ErrorStage::Open, move || slot.open(&token, prepare)).await;
+        abort.disarm();
+        result
+    }
+}
 
-        let reader_native = native.try_clone_native().map_err(|e| {
+fn open_cancelled() -> IoError {
+    IoError::new(ErrorCode::Cancelled, ErrorStage::Open, "打开已取消")
+}
+
+fn check_open(cancel: &CancellationToken) -> Result<(), IoError> {
+    if cancel.is_cancelled() {
+        Err(open_cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+fn prepare_port(
+    port_name: &str,
+    config: PortConfig,
+    discard_on_open: bool,
+    cancel: &CancellationToken,
+) -> Result<ActivePort, IoError> {
+    let builder = serialport::new(port_name, config.baudrate);
+    // 用 open_native() 拿到具体端口类型（TTYPort/COMPort），
+    // 以便为事件驱动/非阻塞读线程提供底层 fd/句柄。
+    let native = builder
+        .data_bits(config.data_bits)
+        .parity(config.parity)
+        .stop_bits(config.stop_bits)
+        .flow_control(config.flow_control)
+        .timeout(Duration::from_millis(config.read_timeout_ms))
+        .open_native()
+        .map_err(|e| {
             IoError::new(
                 ErrorCode::OpenFailed,
                 ErrorStage::Open,
-                format!("克隆串口读句柄失败: {e}"),
+                format!("打开 {port_name} 失败: {e}"),
             )
         })?;
-        let discard = discard_input(&native, discard_on_open);
-        if let Some(Err(error)) = &discard {
-            tracing::warn!(port=%port_name,"打开时清除输入缓冲失败: {error}");
-        }
-        let port = Arc::new(Mutex::new(Box::new(native) as Box<dyn SerialPort>));
-        let buffer = RingBuf::new(config.buffer_size);
-        let read_error = ReaderStatus::default();
-        let reader = ReaderThread::start(reader_native, buffer.clone(), read_error.clone())
-            .map_err(|e| {
-                IoError::new(
-                    ErrorCode::OpenFailed,
-                    ErrorStage::Open,
-                    format!("启动读线程失败: {e}"),
-                )
-            })?;
-        let state = PortState {
-            config: Arc::new(Mutex::new(config)),
-            port_name: port_name.to_owned(),
-            buffer,
-            discard,
-            read_error,
-            delivery: Default::default(),
-            send: Arc::new(SendState::new()),
-        };
-        let opened = state.snapshot();
-        let mut ports = self.ports.lock().unwrap();
-        let std::collections::hash_map::Entry::Vacant(entry) = ports.entry(port_name.to_owned())
-        else {
-            return Err(already_open(port_name));
-        };
-        entry.insert(ActivePort {
-            port,
-            _reader: Some(reader),
-            state,
-            session: Default::default(),
-            interrupt: CancellationToken::new(),
-        });
-        Ok(opened)
+
+    check_open(cancel)?;
+    let reader_native = native.try_clone_native().map_err(|e| {
+        IoError::new(
+            ErrorCode::OpenFailed,
+            ErrorStage::Open,
+            format!("克隆串口读句柄失败: {e}"),
+        )
+    })?;
+    check_open(cancel)?;
+    let discard = discard_input(&native, discard_on_open);
+    if let Some(Err(error)) = &discard {
+        tracing::warn!(port=%port_name,"打开时清除输入缓冲失败: {error}");
     }
+    let port = Arc::new(Mutex::new(Box::new(native) as Box<dyn SerialPort>));
+    let buffer = RingBuf::new(config.buffer_size);
+    let read_error = ReaderStatus::default();
+    check_open(cancel)?;
+    let reader =
+        ReaderThread::start(reader_native, buffer.clone(), read_error.clone()).map_err(|e| {
+            IoError::new(
+                ErrorCode::OpenFailed,
+                ErrorStage::Open,
+                format!("启动读线程失败: {e}"),
+            )
+        })?;
+    let state = PortState {
+        config: Arc::new(Mutex::new(config)),
+        port_name: port_name.to_owned(),
+        buffer,
+        discard,
+        read_error,
+        delivery: Default::default(),
+        send: Arc::new(SendState::new()),
+    };
+    Ok(ActivePort {
+        port,
+        _reader: Some(reader),
+        state,
+        session: Default::default(),
+        interrupt: CancellationToken::new(),
+    })
 }
 
 impl PortRequest<'_> {
@@ -261,11 +385,43 @@ impl PortRequest<'_> {
 impl SerialManager {
     /// 关闭目标连接。如有进行中的文件发送，先请求取消并等待其退出（至多 30 秒）。
     pub async fn close(&self, port_name: &str) -> Result<(), IoError> {
+        self.close_cancellable(port_name, CancellationToken::new())
+            .await
+    }
+
+    /// 等待发送或队列期间允许中止关闭。摘除连接后，即使取消也必须完成资源回收。
+    pub async fn close_cancellable(
+        &self,
+        name: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), IoError> {
+        let (closed, slot) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(close_cancelled()),
+            result = self.detach(name, &cancel) => result?,
+        };
+        // 摘除后不可撤销。即使调用方丢弃 Future，仍要等旧读线程和写句柄都释放才允许重开。
+        blocking(ErrorStage::Close, move || {
+            drop(closed);
+            drop(slot);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn detach(
+        &self,
+        port_name: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(ActivePort, Reservation), IoError> {
         let (claim, send, interrupt) = {
-            let mut ports = self.ports.lock().unwrap();
-            let active = ports
-                .get_mut(port_name)
-                .ok_or_else(|| not_open(port_name).at(ErrorStage::Close))?;
+            let mut ports = self.registry.lock().unwrap();
+            if cancel.is_cancelled() {
+                return Err(close_cancelled());
+            }
+            let Some(active) = ports.active.get_mut(port_name) else {
+                return Err(ports.unavailable(port_name).at(ErrorStage::Close));
+            };
             let first = active.session.closing.fetch_add(1, Ordering::SeqCst) == 0;
             let interrupt = first.then(|| std::mem::take(&mut active.interrupt));
             (
@@ -291,17 +447,26 @@ impl SerialManager {
                 })?;
         }
         let _guard = claim.0.io.lock().await;
-        let mut ports = self.ports.lock().unwrap();
+        let mut ports = self.registry.lock().unwrap();
         let active = ports
+            .active
             .get(port_name)
-            .ok_or_else(|| not_open(port_name).at(ErrorStage::Close))?;
+            .ok_or_else(|| ports.unavailable(port_name).at(ErrorStage::Close))?;
         if !Arc::ptr_eq(&active.session, &claim.0) {
             return Err(session_changed(port_name).at(ErrorStage::Close));
         }
-        let closed = ports.remove(port_name);
-        drop(ports);
-        // 停止读线程并 join 时不持端口表锁。
-        drop(closed);
-        Ok(())
+        if cancel.is_cancelled() {
+            return Err(close_cancelled());
+        }
+        let closed = ports
+            .active
+            .remove(port_name)
+            .expect("在同一表锁内已核实连接");
+        let slot = Reservation::new(self, &mut ports, port_name, Transition::Closing);
+        Ok((closed, slot))
     }
+}
+
+fn close_cancelled() -> IoError {
+    IoError::new(ErrorCode::Cancelled, ErrorStage::Close, "关闭请求已取消")
 }
