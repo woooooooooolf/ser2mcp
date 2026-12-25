@@ -22,9 +22,14 @@ uart_read、uart_exchange、uart_expect、uart_expect_send 可在动作顶层设
 进程在整个动作序列内保持（串口状态不丢失）。
 动作的 timeout 以秒计，原调用与每次续页分别计时，默认每次 120 秒。客户端等待超时时请求取消并终止序列，已提交的写入仍可能执行。
 初始化后先检查 tools/list 声明的输出契约；旧版服务、协议或工具错误、分页异常和客户端超时均中止后续动作并退出 1。
-成功响应的 matched=false、reason=timeout 或 reason=device_error 仍会继续，依赖这些条件的动作请分开判断。
+两个 expect 默认要求 matched=true，send_file 默认要求 reason=completed。普通读取允许超时和断线排尾。
+JSON 对象不允许重复键。执行前用 tools/list 校验预期字段。
+动作顶层 require 可对首个 result 的标量字段作严格相等断言，例如 {"matched":true,"read_error":null,"overflow_delta":0}。
+显式 matched 或相应 reason 可覆盖默认预期，额外条件必须同时满足。失败时以 error.result 保留完整业务结果并停止。
+follow_pages 的后续页只检查分页连续性，不再套用原动作条件。
 """
 import json
+import math
 import subprocess
 import sys
 import threading
@@ -120,10 +125,7 @@ class McpCli:
         return msg
 
     def check_contract(self, actions: list) -> None:
-        if not isinstance(actions, list) or any(
-            not isinstance(act, dict) or not isinstance(act.get("tool"), str) for act in actions
-        ):
-            raise RuntimeError("动作序列必须是包含 tool 字符串的对象数组")
+        validate_actions(actions)
         required = {action["tool"] for action in actions}
         if any(follows_pages(action) for action in actions):
             required.add("uart_read")
@@ -131,17 +133,21 @@ class McpCli:
         result = reply.get("result")
         if "error" in reply or not isinstance(result, dict) or not isinstance(result.get("tools"), list):
             raise RuntimeError(f"tools/list 失败，{reply.get('error', reply)}")
+        schemas = {}
         for tool in result["tools"]:
             if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
                 raise RuntimeError("tools/list 返回无效工具")
             schema = tool.get("outputSchema")
             if isinstance(schema, dict) and schema.get("title") == "Ser2McpResponseV1":
                 required.discard(tool["name"])
+                schemas[tool["name"]] = schema
         if required:
             raise RuntimeError(
                 "tools/list 缺少工具或不支持 Ser2McpResponseV1，请核对工具名并升级 ser2mcp："
                 + ", ".join(sorted(required))
             )
+        for index, act in enumerate(actions, 1):
+            validate_conditions(act, schemas[act["tool"]], index)
 
     def call(self, tool: str, args: dict, timeout: float = 120.0) -> dict:
         msg = self._request("tools/call", {"name": tool, "arguments": args}, timeout)
@@ -180,6 +186,108 @@ def report_failure(tool: str, error: Exception) -> None:
 
 
 RECEIVE_TOOLS = {"uart_read", "uart_exchange", "uart_expect", "uart_expect_send"}
+
+
+# 这些是顺序执行时的默认停止条件，工具返回的 ok 只表示得到了业务结果。
+def conditions(act: dict) -> dict:
+    tool = act["tool"]
+    required = dict(act.get("require", {}))
+    if tool in ("uart_expect", "uart_expect_send"):
+        required.setdefault("matched", required.get("reason", "matched") == "matched")
+    elif tool == "uart_send_file":
+        required.setdefault("reason", "completed")
+    return required
+
+
+def validate_actions(actions: list) -> None:
+    if not isinstance(actions, list):
+        raise RuntimeError("动作序列必须是数组")
+    for index, act in enumerate(actions):
+        label = f"动作序列第 {index + 1} 项"
+        if not isinstance(act, dict) or not isinstance(act.get("tool"), str) or not act["tool"].strip():
+            raise RuntimeError(f"{label} 缺少有效 tool")
+        extra = act.keys() - {"tool", "args", "timeout", "follow_pages", "require"}
+        if extra:
+            raise RuntimeError(f"{label} 包含未知动作字段 {sorted(extra)}")
+        if not isinstance(act.get("args", {}), dict):
+            raise RuntimeError(f"{label} 的 args 必须是对象")
+        timeout = act.get("timeout", 120)
+        if type(timeout) not in (int, float) or not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise RuntimeError(f"{label} 的 timeout 必须是可等待的有限正数（秒）")
+        if type(act.get("follow_pages", False)) is not bool:
+            raise RuntimeError(f"{label} 的 follow_pages 必须是布尔值")
+        if "require" not in act:
+            continue
+        required = act["require"]
+        if not isinstance(required, dict) or not required:
+            raise RuntimeError(f"{label} 的 require 必须是非空对象")
+        tool = act["tool"]
+        if any(type(value) not in (bool, int, str, type(None)) for value in required.values()):
+            raise RuntimeError(f"{label} 的 require 仅支持字符串、整数、布尔值或 null")
+        # exchange 共用 Read 的字段定义，但它写入前会检查快照，只能产生一次新捕获。
+        if tool == "uart_exchange" and required.get("reason") == "page":
+            raise RuntimeError(f"{label} 的 uart_exchange 不会返回 page，续页请使用 uart_read")
+        if (tool in ("uart_expect", "uart_expect_send") and "matched" in required
+                and "reason" in required and required["matched"] != (required["reason"] == "matched")):
+            raise RuntimeError(f"{label} 的 require.matched 与 require.reason 冲突")
+
+
+def definition(root: dict, node: dict) -> dict:
+    """仅解析服务在本工具 outputSchema 内发布的直接引用，不访问外部定义。"""
+    if not isinstance(node, dict):
+        raise ValueError("缺少字段定义")
+    if "$ref" in node:
+        ref = node["$ref"]
+        prefix = "#/$defs/"
+        if not isinstance(ref, str) or not ref.startswith(prefix):
+            raise ValueError("只支持工具内的 $defs 引用")
+        node = root["$defs"][ref[len(prefix):]]
+        if not isinstance(node, dict) or "$ref" in node:
+            raise ValueError("无效的字段定义")
+    return node
+
+
+def accepts_value(spec: dict, value) -> bool:
+    # 仅检查当前输出契约的顶层标量约束。布尔值不能充当 0 或 1。
+    # snapshot 的定义为 anyOf [对象引用, null]。只接受显式 null，不遍历对象。
+    if "anyOf" in spec:
+        return value is None and {"type": "null"} in spec["anyOf"]
+    kinds = spec["type"]
+    if isinstance(kinds, str):
+        kinds = [kinds]
+    names = {bool: "boolean", int: "integer", str: "string", type(None): "null"}
+    if not isinstance(kinds, list) or names.get(type(value)) not in kinds:
+        return False
+    if "const" in spec and spec["const"] != value:
+        return False
+    if "enum" in spec and value not in spec["enum"]:
+        return False
+    if type(value) is int:
+        return 0 <= value < 2**64 and spec.get("minimum", 0) <= value <= spec.get("maximum", 2**64 - 1)
+    if type(value) is str:
+        return spec.get("minLength", 0) <= len(value) <= spec.get("maxLength", sys.maxsize)
+    return True
+
+
+def validate_conditions(act: dict, schema: dict, index: int) -> None:
+    # 开始执行前核对整个序列，避免靠另一份手写的结果字段表猜测服务能力。
+    for key, value in conditions(act).items():
+        try:
+            result = definition(schema, schema["properties"]["result"])
+            field = definition(schema, result["properties"][key])
+            valid = accepts_value(field, value)
+        except (KeyError, ValueError, TypeError, IndexError):
+            valid = False
+        if not valid:
+            raise RuntimeError(f"动作序列第 {index} 项的 {act['tool']} 不支持该 require.{key} 条件，请核对 outputSchema")
+
+
+def check_result(required: dict, result: dict):
+    for key, expected in required.items():
+        if key not in result or type(result[key]) is not type(expected) or result[key] != expected:
+            return {"code": "require_failed", "message": f"动作未满足 require.{key}",
+                    "field": key, "expected": expected, "result": result}
+    return None
 
 
 def follows_pages(act: dict) -> bool:
@@ -229,6 +337,7 @@ def run_action(cli: McpCli, act: dict) -> bool:
     timeout = act.get("timeout", 120.0)
     follow = follows_pages(act)
     total = None
+    required = conditions(act)
     while True:
         try:
             out = cli.call(tool, args, timeout=timeout)
@@ -236,6 +345,10 @@ def run_action(cli: McpCli, act: dict) -> bool:
             report_failure(tool, e)
             return False
         cursor = None
+        if required and out["ok"]:
+            error = check_result(required, out["result"])
+            if error is not None:
+                out = {"ok": False, "error": error}
         if follow and out["ok"]:
             try:
                 cursor = next_page(tool, out["result"], args, total)
@@ -246,6 +359,26 @@ def run_action(cli: McpCli, act: dict) -> bool:
             return out["ok"]
         total = out["result"]["snapshot"]["total_bytes"]
         tool, args = "uart_read", cursor
+        required = {}
+
+
+def parse_plan(text: str):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"动作序列中存在重复字段 {key!r}")
+            result[key] = value
+        return result
+
+    def finite_number(token):
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError("动作序列中存在非有限数值")
+        return number
+
+    return json.loads(text, object_pairs_hook=unique_object, parse_float=finite_number,
+                      parse_constant=finite_number)
 
 
 def main():
@@ -255,7 +388,11 @@ def main():
         print(__doc__)
         sys.exit(2)
     binary, seq_json = sys.argv[1], sys.argv[2]
-    actions = json.loads(seq_json)
+    try:
+        actions = parse_plan(seq_json)
+    except ValueError as e:
+        report_failure("initialize", e)
+        sys.exit(1)
     try:
         cli = McpCli(binary)
     except OSError as e:

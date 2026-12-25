@@ -92,6 +92,31 @@ class CliPtyTest(unittest.TestCase):
             buf.extend(bytes.fromhex(page["data"]))
         self.assertTrue(list(captures.values()) == [binary, prefix, b"READY", b"END"])
 
+    def test_missing_ready_marker_prevents_later_device_write(self):
+        actions = [
+            self.action("uart_open"),
+            self.action("uart_expect", data="ARM", mode="text", pattern="READY",
+                        pattern_mode="text", match_scope="new", timeout_ms=500),
+            self.action("uart_write", data="LATE", mode="text"),
+        ]
+        rows = self.run_cli(actions, [(b"ARM", b"BUSY")], 1)
+        self.assertEqual([row["tool"] for row in rows], ["uart_open", "uart_expect"])
+        error = rows[-1]["error"]
+        self.assertEqual(error["code"], "require_failed")
+        self.assertEqual(error["result"]["written"], 3)
+        self.assertFalse(error["result"]["matched"])
+        self.assertEqual(error["result"]["reason"], "timeout")
+
+    def test_explicitly_expected_miss_permits_recovery_write(self):
+        wait = self.action("uart_expect_send", pattern="READY", pattern_mode="text",
+                           reply="ACK", reply_mode="text", timeout_ms=0)
+        wait["require"] = {"reason": "timeout", "written": 0, "snapshot": None}
+        actions = [self.action("uart_open"), wait,
+                   self.action("uart_write", data="RECOVER", mode="text"), self.action("uart_close")]
+        rows = self.run_cli(actions, [(b"RECOVER", b"")], 0)
+        self.assertFalse(rows[1]["result"]["matched"])
+        self.assertEqual(rows[2]["result"]["written"], 7)
+
     def test_invalid_hex_aborts_before_this_or_next_write(self):
         actions = [
             self.action("uart_open"),
@@ -104,3 +129,33 @@ class CliPtyTest(unittest.TestCase):
         error = rows[-1]["error"]
         self.assertEqual((error["code"], error["field"], error["written"]),
                          ("invalid_argument", "data", 0))
+
+    def test_invalid_later_requirement_is_checked_before_open_or_write(self):
+        read = self.action("uart_read", timeout_ms=0)
+        read["require"] = {"bytes": 1048577}  # 超过服务实际声明的最大页长
+        plan = [self.action("uart_open"), self.action("uart_write", data="41"), read]
+        run = subprocess.run(
+            [sys.executable, "-B", str(CLI), str(SERVER), json.dumps(plan)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        failure = json.loads(run.stdout)
+        self.assertEqual(failure["tool"], "initialize")
+        self.assertIn("require.bytes", failure["error"])
+        self.assertFalse(select.select([self.master], [], [], 0)[0])
+
+    def test_failed_file_requirement_keeps_written_progress_and_stops_next_command(self):
+        body = b"\x00\xffABC"
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.raw"
+            source.write_bytes(body)
+            transfer = self.action("uart_send_file", path=str(source), mode="text",
+                                   chunk_size=2, expected_raw_bytes=len(body))
+            transfer["require"] = {"sent_bytes": len(body) + 1, "device_error": None}
+            rows = self.run_cli([self.action("uart_open"), transfer,
+                                 self.action("uart_write", mode="text", data="STOP")],
+                                [(body, b"")], 1)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["error"]["code"], "require_failed")
+        progress = rows[-1]["error"]["result"]
+        self.assertEqual(progress["reason"], "completed")
+        self.assertEqual((progress["sent_bytes"], progress["chunks"]), (len(body), 3))
