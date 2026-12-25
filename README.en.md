@@ -10,6 +10,8 @@ ser2mcp is a local UART serial-port MCP server. It exposes port discovery, confi
 
 **Version note**　Source builds use `Ser2McpResponseV1`. Prebuilt V1.0.2 programs use the previous interface. Check `outputSchema.title` in `tools/list` and use the SKILLs from the matching build. The development and prebuilt programs may report the same package version.
 
+Prebuilt packages target Windows x64, Linux x64 and macOS ARM64. Build from source for other architectures.
+
 ## Core Capabilities
 
 - 14 `uart_*` tools for concurrent operation on independent ports, runtime reconfiguration, write-and-read exchanges, and pattern-based timing workflows
@@ -69,6 +71,8 @@ The Agent should follow the configuration and directory conventions of the insta
 The root `marketplace.json` exposes this repository as a ZCode plugin marketplace, with the plugin manifest at `.zcode-plugin/plugin.json`. In ZCode, open **Settings → Plugins**, choose **Create → Add Marketplace**, enter the full repository URL `https://github.com/woooooooooolf/ser2mcp`, then install and enable `ser2mcp`.
 
 Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify with `uart_list_ports`; an empty `result.ports` array (`ports` on V1.0.2) is valid when no ports are enumerable. For offline installation, add the repository directory as a local marketplace source.
+
+The ZCode manifest sets `timeoutMs=90000`. If the host applies this to a single call, 1 MiB at 115200 baud, 8N1, with zero inter-chunk delay will exceed that budget. Raw data takes about 91 seconds and Base64 about 123 seconds. Use `uart_send_estimate`, allow a margin and verify timeout behavior in your host.
 
 ## Tools
 
@@ -133,6 +137,7 @@ Important semantic boundaries:
 - `matched=true` only proves that the pattern matched within the selected scope under raw-byte or ANSI-ignoring semantics; it does not prove transaction success. Use prompts/output markers for terminals, status codes or transaction IDs for AT/no-echo MCUs, and frame fields plus validation for binary protocols.
 - `uart_expect.match_scope="buffer"` (the default) includes historical unread data. With `"new"`, the server records a byte position when the request gets its turn on this session, before the optional write. Only later bytes can start a match. On terminals with input echo, disable echo or use an output marker whose complete pattern does not occur contiguously in the command text.
 - Patterns match raw bytes by default. On colorized terminals, explicitly set `ignore_ansi=true` to skip common CSI, OSC, and related ANSI control sequences while matching. This option does not modify the raw buffer or returned data; do not enable it for binary protocols.
+- Both expect tools carry search progress across fragments within a single call. Use one wait for a marker. Clearing, consumption and overflow change the retained range and may require rescanning. Check `overflow_delta` and `overflow_total` for lost data.
 - With `timeout_ms=0` both expect tools check only bytes already present at the start of the probe and still retained. For positive timeouts the server uses observation time. A match first observed after the deadline will not trigger a reply. If writing a reply fails after a match, check the reported consumption, write progress, and device state before retrying.
 - `uart_expect_send.newline` applies to `reply`. For a terminal reply, use `reply_mode="text"` with `newline="crlf"` instead of embedding the line ending in the reply text.
 - By default `uart_expect` captures through the end of a match. The marker can appear on a later page. Bytes after it stay in the live buffer.
@@ -177,11 +182,25 @@ Async Rust applications can use `open_configured`, `available_async`, `clear_asy
 
 Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](examples/loopback.rs).
 
+## CLI and conditional execution
+
 The helper script runs its action list sequentially. Use a client that can submit concurrent requests to work on several ports in parallel.
 
 For receive actions in `scripts/mcp_cli.py`, enable `"follow_pages": true` on builds advertising `Ser2McpResponseV1`, for example `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`. By default only one page is printed. When enabled, the script reads to the end of this snapshot in the same process, prints one JSON line per page and labels continuations `uart_read`. It does not fetch the next live batch. Each request has its own timeout. A tool error or invalid page stops the sequence.
 
-The current CLI checks the contract of all required tools before the first action. Contract mismatches, protocol or tool errors, invalid pages and client timeouts stop the sequence and exit with code 1. A timeout also triggers a cancellation attempt. Normal results with `reason="timeout"`, `reason="device_error"` or `matched=false` do not stop the sequence. Check the match before sending any data that depends on a readiness marker.
+Run `python -B scripts/mcp_cli.py <server-path> '<JSON action array>'`. Place `require` on the action, outside `args`. Both expect tools require `matched=true` by default, and `uart_send_file` requires `reason="completed"`. A failed check returns `error.code="require_failed"`, preserves the first result and any write progress in `error.result`, stops pagination and subsequent actions, and exits with code 1. Ordinary reads still allow timeouts and recovery after disconnects. To explicitly expect a timeout, use `"require":{"reason":"timeout","read_error":null}`.
+
+The example assumes a device that accepts `ARM`, replies with the complete line `\r\nREADY\r\n` and then accepts `GO`. A bare `READY` would also match `NOT_READY` or `ALREADY`. Adapt the port and commands to the actual protocol. The CLI checks tool contracts and result conditions for the whole plan before calling tools. Conditions apply to the first result only and cannot undo writes already submitted, including an automatic reply from `uart_expect_send`.
+
+<!-- cli-guard-example -->
+```json
+[
+  {"tool":"uart_open","args":{"port":"COM3"},"require":{"input_discarded":true,"read_error":null}},
+  {"tool":"uart_expect","args":{"port":"COM3","data":"ARM","mode":"text","pattern":"\r\nREADY\r\n","pattern_mode":"text","match_scope":"new","read_mode":"text-escaped","timeout_ms":5000},"follow_pages":true,"require":{"read_error":null,"overflow_delta":0}},
+  {"tool":"uart_write","args":{"port":"COM3","mode":"text","data":"GO"}},
+  {"tool":"uart_close","args":{"port":"COM3"}}
+]
+```
 
 ## Validation and Development
 
@@ -197,6 +216,10 @@ cargo doc --locked --no-deps
 The Python tests use only the standard library. On Windows, substitute `python` for `python3` if needed.
 
 On Linux, `cargo test` also covers PTY hangups, a 3 MiB exchange over stdio and a software loopback. Build `target/debug/ser2mcp` before running the Python suite to exercise CLI paging and abort behavior over a real PTY. These tests do not access physical devices.
+
+Run `cargo test --release --locked --lib ring::benchmark::fragmented_stream -- --ignored --exact --nocapture --test-threads=1` to measure fragmented matching in memory. See `docs/MATCHING.md` in the source tree for methodology.
+
+`latency_probe` discards pending input and sends Linux shell commands. Only use it on an authorized device. All three modes require an explicit port. Build the service with `cargo build --locked --release` first. The probe prints the selected executable and version, then checks the tool contract and connection state before writing. It stops if the driver cannot confirm that it discarded pending input.
 
 Use a physical TX-RX loopback for hardware validation.
 

@@ -152,14 +152,21 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - read/exchange 仅 `timeout` 或 `device_error` 时可能返回 `bytes=0`。`new_data_observed` 说明本次捕获是否观察到新上行，历史分页时为 false。
 - `uart_exchange` 会保留并返回调用前的历史缓冲，但历史数据不会单独触发 idle/max_bytes；收尾前至少等到一批本次写入后的新上行数据。
 - `uart_expect` 的 pattern 大小写敏感且不支持正则。默认按原始字节匹配；仅在彩色终端中可设 `ignore_ansi=true` 跳过常见 CSI、OSC 等 ANSI 控制序列。该选项只影响匹配，返回 data 仍保留原始字节；二进制协议不要启用。
+- 使用一次有界等待，服务会在同一请求内接续检查新到的分片，处理跨片条件和合法 UTF-8 中与 C1 控制码同值的续字节。不要为了分片反复下发带 `data` 的命令。清空、消费或覆盖改变了可用范围，丢失的字节无法找回。控制序列开头被覆盖后，原来隐藏的文字可能在剩余区可见。关键标记需核对溢出及设备状态。
 - `uart_expect` / `uart_expect_send` 进入等待时先检查一次缓冲，即使 `timeout_ms=0` 也会检查。后续按服务端观察时间判定超时。超时后才观察到的字节留在缓冲，不触发回复。
 - `uart_expect_send` 命中后若写入失败，先检查错误中已消费和已写入的字节数。回复可能部分写入。若错误包含 `snapshot`，用 `uart_read` 重新取回已截获的前缀，无需再次触发回复。`consume=false` 时标记仍在活动缓冲，重复调用可能再次发送。
-- `matched=true` 只证明 pattern 按所选原始/忽略 ANSI 语义命中，不证明它来自当前事务或具有设备协议上的成功含义。
+- `matched=true` 只证明 pattern 按所选原始/忽略 ANSI 语义命中，不证明它来自当前事务或具有设备协议上的成功含义。`READY` 也能命中 `NOT_READY` 和 `ALREADY`。按协议加入分隔符，例如 `\r\nREADY\r\n`，或用包含本次事务标识的独立标记。
 - `match_scope="buffer"`（默认）同时匹配历史未读与调用后新数据；只等待未来响应或事件时用 `"new"`。`new` 在轮到本次操作后、可选发送前记录字节水位，只有之后收到的字节可作为 pattern 起点。`consume=true` 的返回仍可能包含水位之前的历史前缀。
 - `consume=true`（默认）只消费到 pattern 结尾；pattern 之后的数据保留在缓冲，会进入后续读取。
 - 匹配结果中的 `pattern` 最多回显输入的前 256 个 UTF-8 字节，截短时 `pattern_truncated=true`。`pattern_bytes` 是完整模式解码后的字节数，匹配使用完整模式。
 - 不要固定在 expect 前调用 `uart_clear`：历史数据无价值且允许丢弃时可清理；需要保留启动日志、异步事件或遥测时使用 `match_scope="new"`。
 - `overflow_delta > 0` 表示上次消费以来有字节被覆盖。调大 `buffer_size` 或更频繁地读取，并重新获取关键数据。expect 超时只报告增量，保留基线。`consume=false` 命中时增量为 0，也保留基线，可用 `overflow_total` 检查累计值。
+
+## 使用仓库的 Python 辅助客户端
+
+- 直接调用 MCP 工具时按工具清单传参。`require`、`follow_pages`、`timeout` 只属于当前源码中的 `scripts/mcp_cli.py` 动作，放在 `args` 外面。该脚本按列表顺序调用，同一条命令不会因自动续页而重发。
+- 两个 expect 默认要求 `matched=true`。等待就绪时可在动作顶层添加 `"require":{"read_error":null,"overflow_delta":0}`。若明确期待超时，使用 `"require":{"reason":"timeout","read_error":null}`。单独设置 `matched=false` 也可能接受设备断线。
+- 每项条件只对首个业务结果做严格相等检查。`require_failed` 时从 `error.result` 核实实际命中、已写入量及快照，后续动作与续页已停止。当前动作可能已写入或自动回复。必须先检查结果再决定是否回复时，先用 `uart_expect`，不要预先安排自动回复。
 
 ## 取消与失败恢复
 

@@ -66,19 +66,21 @@ class CliPtyTest(unittest.TestCase):
 
     def test_follow_pages_stops_at_each_capture_and_never_repeats_io(self):
         binary = bytes((index * 5 + 9) % 256 for index in range(65539))
-        prefix = b"P" * 12000 + b"OK"
+        # 跨过 16 KiB 边界。合法 UTF-8 中的 0x9c 不能提前结束 OSC，让隐藏的 OK 命中。
+        prefix = b"P" * (16384 - 2) + b"\x1b]\xf0\x9c\x80\x80OK\x07O\x1b[32mK"
+        ready = b"R\x1b[0mEADY"
         actions = [
             self.action("uart_open"),
             self.action("uart_exchange", mode="text", data="GO", max_bytes=len(binary),
                         idle_ms=10000, timeout_ms=30000, limit_bytes=3072),
             self.action("uart_expect", data="NEXT", mode="text", pattern="OK",
-                        pattern_mode="text", match_scope="new", limit_bytes=1024),
+                        pattern_mode="text", match_scope="new", ignore_ansi=True, limit_bytes=1024),
             self.action("uart_expect_send", pattern="READY", pattern_mode="text",
-                        reply="YES", reply_mode="text", limit_bytes=2),
+                        reply="YES", reply_mode="text", ignore_ansi=True, limit_bytes=2),
             self.action("uart_read", max_bytes=3, limit_bytes=1),
             self.action("uart_close"),
         ]
-        rows = self.run_cli(actions, [(b"GO", binary), (b"NEXT", prefix + b"READY"),
+        rows = self.run_cli(actions, [(b"GO", binary), (b"NEXT", prefix + ready),
                                       (b"YES", b"END")], 0)
         self.assertTrue(all(row["ok"] for row in rows))
         captures = {}
@@ -90,7 +92,7 @@ class CliPtyTest(unittest.TestCase):
             if page["offset"]:
                 self.assertEqual(row["tool"], "uart_read")
             buf.extend(bytes.fromhex(page["data"]))
-        self.assertTrue(list(captures.values()) == [binary, prefix, b"READY", b"END"])
+        self.assertTrue(list(captures.values()) == [binary, prefix, ready, b"END"])
 
     def test_missing_ready_marker_prevents_later_device_write(self):
         actions = [
@@ -159,3 +161,22 @@ class CliPtyTest(unittest.TestCase):
         progress = rows[-1]["error"]["result"]
         self.assertEqual(progress["reason"], "completed")
         self.assertEqual((progress["sent_bytes"], progress["chunks"]), (len(body), 3))
+
+    def test_published_action_sequence_never_sends_go_without_ready(self):
+        def plan(readme):
+            text = (ROOT / readme).read_text(encoding="utf-8")
+            example = text.split("<!-- cli-guard-example -->\n```json\n", 1)[1].split("\n```", 1)[0]
+            return json.loads(example)
+
+        actions = plan("README.md")
+        self.assertEqual(actions, plan("README.en.md"))
+        for action in actions:
+            self.assertEqual(action["args"]["port"], "COM3")
+            action["args"]["port"] = self.name
+        rows = self.run_cli(actions, [(b"ARM", b"\r\nREADY\r\n"), (b"GO", b"")], 0)
+        self.assertTrue(rows[1]["result"]["matched"])
+        self.assertEqual(rows[2]["result"]["written"], 2)
+        rows = self.run_cli(actions, [(b"ARM", b"\r\nBUSY\r\nNOT_READY\r\nALREADY\r\n")], 1)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["error"]["code"], "require_failed")
+        self.assertFalse(rows[-1]["error"]["result"]["matched"])

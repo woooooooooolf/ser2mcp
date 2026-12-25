@@ -20,7 +20,7 @@ ser2mcp 是一个本地 UART 串口 MCP 服务器，把串口枚举、配置、�
 
 ## 安装与接入
 
-可从 [Releases](https://github.com/woooooooooolf/ser2mcp/releases) 下载对应平台的预编译包，也可以使用 Rust 1.88 或更高版本从源码构建：
+预编译包面向 Windows x64、Linux x64 和 macOS ARM64。可从 [Releases](https://github.com/woooooooooolf/ser2mcp/releases) 下载对应平台的预编译包，也可以使用 Rust 1.88 或更高版本从源码构建：
 
 ```bash
 git clone https://github.com/woooooooooolf/ser2mcp.git
@@ -69,6 +69,8 @@ Agent 应以当前 DSH 版本的配置和目录约定为准，完成 stdio MCP �
 仓库根目录的 `marketplace.json` 提供 ZCode 插件市场，插件清单位于 `.zcode-plugin/plugin.json`。在 ZCode 中打开 **设置 → 插件**，点击右上角 **创建 → 添加插件市场**，输入完整仓库地址 `https://github.com/woooooooooolf/ser2mcp`，然后安装并启用 `ser2mcp`。
 
 安装后会自动加载全部 `uart_*` MCP 工具和仓库内的两个 SKILL。调用 `uart_list_ports` 验证；成功时查看 `result.ports`（V1.0.2 为 `ports`），空数组表示当前没有可枚举串口。离线安装时可把仓库目录作为本地市场源。
+
+仓库的 ZCode 清单中 `timeoutMs=90000`。如果宿主将其用于单次调用，按 115200、8N1、无片间等待传输 1 MiB 的原始数据约需 91 秒，Base64 约需 123 秒，均超过预算。先用 `uart_send_estimate` 核对并预留时间。不同宿主的超时行为需实测。
 
 ## 工具
 
@@ -133,6 +135,7 @@ Reasonix 与 ZCode 安装插件后会同时获得这两个 SKILL。Claude Code�
 - `matched=true` 只证明 pattern 按所选的原始字节/忽略 ANSI 语义在匹配范围内命中，不代表设备事务成功；终端用提示符/输出标记，AT 或无回显 MCU 用状态码/事务标识，二进制协议用帧字段与校验
 - `uart_expect.match_scope="buffer"`（默认）允许历史未读数据参与匹配。使用 `"new"` 时，以轮到本连接执行后、可选发送前记录的字节位置为起点匹配新数据。对开启输入回显的终端，关闭回显或使用完整 pattern 不连续出现在命令文本中的输出锚点
 - pattern 默认按原始字节匹配；彩色终端中可显式设置 `ignore_ansi=true`，让匹配跳过常见 CSI、OSC 等 ANSI 控制序列。该选项不修改原始缓冲或返回数据，二进制协议不要启用
+- 两个 expect 工具在同一次等待中增量匹配分片输入。无需反复发送命令或切成多次短等待。清空、消费和覆盖会改变有效范围，必要时重新扫描。检查 `overflow_delta` 和 `overflow_total`，被覆盖的数据不能恢复。
 - 两个 expect 工具在 `timeout_ms=0` 时只检查本次探测开始时已有且仍保留的字节。正超时以服务端观察时间为准。超时后才观察到的匹配不会触发回复。若命中后回复写入失败，请检查错误中的已消费、已写入信息和设备状态，避免重复触发
 - `uart_expect_send.newline` 作用于 `reply`；终端回复可传 `reply_mode="text"` 和 `newline="crlf"`，不需要把行尾嵌入 reply 文本
 - `uart_expect` 默认截取到命中标记末尾。标记可能位于后续页，`matched` 针对完整匹配范围。标记之后的字节留在实时缓冲区
@@ -177,9 +180,23 @@ Reasonix 与 ZCode 安装插件后会同时获得这两个 SKILL。Claude Code�
 
 Rust 调用方通过 `manager.request(port, cancel)?` 取得一次性的 `PortRequest`，再调用其读写、匹配、配置或发送方法。用 `page_size(PageSize::try_from(n)?)` 设置页大小，用 `read_snapshot(id, offset)` 重读。无需取消时可传 `Default::default()`。示例见 [loopback](examples/loopback.rs)。
 
+## 辅助客户端与条件执行
+
 `scripts/mcp_cli.py` 按列表顺序逐一执行动作。要让多个端口并行，请使用支持并发请求的 MCP 客户端。辅助脚本的接收动作可以设置 `"follow_pages": true`，例如 `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`。默认只打印一页。开启后在同一进程内按偏移读至这次快照末尾，每页一行 JSON，续页标为 `uart_read`。不会追读下一批实时数据。每页单独计时，工具失败或分页异常会中止后续动作。请与声明 `Ser2McpResponseV1` 的服务配套使用。
 
-新版辅助客户端在第一条动作前检查本次所需工具的契约。与旧服务不匹配、协议错误、工具错误、分页异常或客户端超时都会停止后续动作并退出 1。客户端超时会尝试发送 MCP 取消通知。正常返回的 `reason="timeout"`、`reason="device_error"` 或 `matched=false` 仍会继续序列。对就绪标记有依赖的写入须先在调用方检查匹配结果。
+调用方式为 `python -B scripts/mcp_cli.py <程序路径> '<动作数组 JSON>'`。动作的 `require` 由脚本检查，放在 `args` 外面。两个 expect 默认要求 `matched=true`，`uart_send_file` 默认要求 `reason="completed"`。不满足条件时返回 `error.code="require_failed"`，保留 `error.result` 和写入进度，停止续页及后续动作，退出码为 1。普通读取仍可取回超时或断线数据。需要明确等待超时时设 `"require":{"reason":"timeout","read_error":null}`。
+
+示例假设设备收到 `ARM` 后返回完整的 `\r\nREADY\r\n`，然后才接受 `GO`。匹配按字节查找，单独使用 `READY` 也会命中 `NOT_READY` 或 `ALREADY`。请替换为获准的端口和实际协议。脚本会先检查工具契约及全组结果条件。当前动作已提交的写入无法撤回，包括 `uart_expect_send` 的即时回复。条件只在首个结果上检查。详见 [MCP 契约与脚本行为](docs/MCP_CONTRACT.md)。
+
+<!-- cli-guard-example -->
+```json
+[
+  {"tool":"uart_open","args":{"port":"COM3"},"require":{"input_discarded":true,"read_error":null}},
+  {"tool":"uart_expect","args":{"port":"COM3","data":"ARM","mode":"text","pattern":"\r\nREADY\r\n","pattern_mode":"text","match_scope":"new","read_mode":"text-escaped","timeout_ms":5000},"follow_pages":true,"require":{"read_error":null,"overflow_delta":0}},
+  {"tool":"uart_write","args":{"port":"COM3","mode":"text","data":"GO"}},
+  {"tool":"uart_close","args":{"port":"COM3"}}
+]
+```
 
 ## 验证与开发
 
@@ -195,6 +212,10 @@ cargo doc --locked --no-deps
 Python 单测只用标准库，Windows 可将 `python3` 替换为 `python`。
 
 Linux 上普通 `cargo test` 还会运行内核 PTY 挂断、3 MiB stdio 交换与软件回环测试。先生成 `target/debug/ser2mcp` 再运行脚本测试，可额外验证 CLI 多页读回与错误后停止写入。这些用例不接触物理设备。
+
+分片匹配的本地基准不访问设备。可在源码目录运行 `cargo test --release --locked --lib ring::benchmark::fragmented_stream -- --ignored --exact --nocapture --test-threads=1`。源码中的 `docs/MATCHING.md` 说明各项指标。
+
+`latency_probe` 会清除旧输入并发出 Linux Shell 命令。仅在确认设备和授权后运行。普通、`bench` 和 `benchw` 三种模式都必须显式提供端口。先用 `cargo build --locked --release` 编译服务，探针会打印所选程序路径及版本，核对工具契约与连接状态后再写入。驱动未确认丢弃旧输入时停止测量。
 
 另可使用真实硬件进行 TX-RX 回环测试。
 

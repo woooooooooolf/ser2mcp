@@ -60,6 +60,12 @@
 - 十六进制每组可带 `0x` 或 `0X` 前缀，组内必须是偶数位。空格、制表符、CR、LF、逗号和分号可分隔分组。`0x41,4243;0X44` 有效。`0x1 0x2`、`0x` 或仅分隔符均无效。
 - `pattern` 解码后长度为 `1..=min(65536, buffer_size)`。`ignore_ansi` 不改变返回的原始字节。`pattern` 回显最多显示输入前 256 个 UTF-8 字节，`pattern_truncated` 标记截短，`pattern_bytes` 是完整模式的解码长度。
 
+## 分片匹配
+
+`uart_expect` 与 `uart_expect_send` 会在一次等待内保留匹配进度。原始字节或忽略 ANSI 的可见字节都可跨多次到达。增量查找、长缓冲分段扫描均不改变原始偏移和分页单位。`match_scope="new"` 限制命中起点，消费时仍保留之前的原始前缀。已消费、清空或被覆盖的内容不再参与匹配。
+
+按剩余未读区解释 ANSI。控制序列开头被覆盖时，保留下来的文字可能重新可见。必要时会从当前起点重查。发现数据缺口时不要仅凭 `matched` 推断事务已完成。超时、取消和已知断线都会阻止仍在等待的自动回复。
+
 ## 多端口并发与关闭
 
 先检查 `initialize` 返回的 `instructions` 是否明确说明不同串口可独立并行。`Ser2McpResponseV1` 只标识返回结构。每次成功打开端口都会建立独立的先进先出队列（FIFO）。同一服务实例内，宿主支持并发调用时，A 等待匹配或发送文件期间，B 可以独立收发。避免通过多个别名同时操作同一物理端口。调度和驱动延迟仍会影响响应时间。
@@ -117,8 +123,23 @@
 
 `stage` 的枚举为 `validate`、`dispatch`、`list`、`prepare`、`open`、`configure`、`read`、`write`、`flush`、`reply`、`reply_write`、`reply_flush`、`snapshot`、`file_open`、`file_read`、`estimate`、`clear`、`cancel`、`close`。同一个错误码可出现在多个阶段。例如端口未打开时，写入在 `prepare` 阶段失败，关闭在 `close` 阶段失败。
 
+## Python 辅助客户端的动作条件
+
+当前源码中的 `scripts/mcp_cli.py` 顺序执行动作。动作的 `tool`、`args`、`timeout`（秒）、`follow_pages` 和 `require` 属于客户端。只有 `args` 会作为工具参数传入。脚本先检查整个动作数组的控制字段、所需工具和条件所用的输出 Schema。每项工具参数仍由服务在该项调用时校验。JSON 中含重复键、非有限数值或未知动作字段时会停止。
+
+| 动作 | 成功结果的默认预期 | 可用条件举例 |
+|---|---|---|
+| `uart_expect`、`uart_expect_send` | `matched=true` | `{"overflow_delta":0,"read_error":null}` 会同时要求命中。`{"reason":"timeout","written":0}` 明确预期超时且没有写入 |
+| `uart_send_file` | `reason="completed"` | `{"sent_bytes":512}` 额外核对驱动接受量。`{"reason":"duration_limit"}` 明确允许并要求限时结束 |
+| 其他 | 无额外默认值 | `uart_open` 可要求 `{"input_discarded":true}`。`uart_read` 默认保留超时和断线结果以便排尾 |
+
+- `require` 必须是非空对象，所有条件同时成立。仅支持 `result` 顶层声明的字符串、非负整数、布尔值和允许为空的 null，严格区分类型、缺失值和 null。可以检查 `snapshot=null`，不支持对象相等或嵌套路径。`uart_exchange` 不会返回 `reason="page"`。
+- 两个 expect 可显式指定 `matched` 或 `reason` 改变默认值，二者不能冲突。只指定 `matched=false` 会同时接受超时和设备错误。文件动作可用显式 `reason` 改变预期。
+- 条件在原工具第一次成功返回时检查。失败行使用客户端的 `ok=false`、`error.code="require_failed"`，原结果在 `error.result`，另含 `field`、`expected` 和 `message`。脚本停止续页与后续动作并退出 1。条件通过后，自动续页核对快照 ID、长度和偏移，不重复检查首个动作条件。
+- 客户端条件不能阻止当前动作已经发生的写入、消费或即时回复。若要用条件决定是否发送下一条命令，分成等待和写入两个动作。直接调用 MCP 时仍须自行检查业务结果。`require_failed` 只出现在客户端输出，不属于服务器错误码。
+
 ## 迁移与验证
 
-旧客户端直接读取 `structuredContent.data` 等字段。新版先分支检查 `ok`，再使用 `structuredContent.result.data` 或 `structuredContent.error.code`。升级后重新加载工具清单。`scripts/mcp_cli.py` 在第一条动作前检查所需工具的契约标识，遇到不匹配的旧程序会停止。协议、工具或分页错误也会停止后续动作，退出码为 1。按条件发送时仍须自行判断 `matched` 和 `reason`。
+旧客户端直接读取 `structuredContent.data` 等字段。新版先分支检查 `ok`，再使用 `structuredContent.result.data` 或 `structuredContent.error.code`。升级后重新加载工具清单。`scripts/mcp_cli.py` 在第一条动作前检查所需工具的契约标识，遇到不匹配的旧程序会停止。协议、工具或分页错误也会停止后续动作，退出码为 1。使用旧版脚本时不要假定具备上述动作条件。
 
 开发验证运行 `cargo test --locked --all-features` 和 `python -B -m unittest discover -s scripts -v`。测试独立校验真实 MCP 工具的两个 Schema、响应内容与两份 SKILL 参数表。Linux 先用 `cargo build --locked` 编译调试程序，再运行 Python 测试即可覆盖真实 CLI 与 PTY。Linux 常规测试还包含内核伪终端、分页与软件回环，实际 USB 设备与硬件流控需另行验收。
