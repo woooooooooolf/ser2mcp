@@ -18,10 +18,11 @@
 uart_read、uart_exchange、uart_expect、uart_expect_send 可在动作顶层设 follow_pages=true。
 默认只输出一次；开启后在同一进程中读到当前快照末尾，每页各一行，首行标原工具，
 续页标 uart_read，沿用 read_mode、limit_bytes。按原始字节 offset + bytes 推进，
-重读旧页也从该页末尾接续。不会追读实时数据。开启时工具失败或分页异常即退出 1。
+重读旧页也从该页末尾接续。不会追读实时数据。分页异常时保留本页结果供排查。
 进程在整个动作序列内保持（串口状态不丢失）。
 动作的 timeout 以秒计，原调用与每次续页分别计时，默认每次 120 秒。客户端等待超时时请求取消并终止序列，已提交的写入仍可能执行。
-工具正常返回的 matched=false 或 reason=timeout 不会中止序列，依赖这些条件的动作请分开判断。
+初始化后先检查 tools/list 声明的输出契约；旧版服务、协议或工具错误、分页异常和客户端超时均中止后续动作并退出 1。
+成功响应的 matched=false、reason=timeout 或 reason=device_error 仍会继续，依赖这些条件的动作请分开判断。
 """
 import json
 import subprocess
@@ -109,7 +110,7 @@ class McpCli:
 
     def initialize(self) -> dict:
         msg = self._request("initialize", {
-            "protocolVersion": "2025-03-26",
+            "protocolVersion": "2025-06-18",
             "capabilities": {},
             "clientInfo": {"name": "mcp-cli", "version": "0.1.0"},
         }, timeout=15)
@@ -118,6 +119,30 @@ class McpCli:
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         return msg
 
+    def check_contract(self, actions: list) -> None:
+        if not isinstance(actions, list) or any(
+            not isinstance(act, dict) or not isinstance(act.get("tool"), str) for act in actions
+        ):
+            raise RuntimeError("动作序列必须是包含 tool 字符串的对象数组")
+        required = {action["tool"] for action in actions}
+        if any(follows_pages(action) for action in actions):
+            required.add("uart_read")
+        reply = self._request("tools/list", {}, timeout=15)
+        result = reply.get("result")
+        if "error" in reply or not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+            raise RuntimeError(f"tools/list 失败，{reply.get('error', reply)}")
+        for tool in result["tools"]:
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
+                raise RuntimeError("tools/list 返回无效工具")
+            schema = tool.get("outputSchema")
+            if isinstance(schema, dict) and schema.get("title") == "Ser2McpResponseV1":
+                required.discard(tool["name"])
+        if required:
+            raise RuntimeError(
+                "tools/list 缺少工具或不支持 Ser2McpResponseV1，请核对工具名并升级 ser2mcp："
+                + ", ".join(sorted(required))
+            )
+
     def call(self, tool: str, args: dict, timeout: float = 120.0) -> dict:
         msg = self._request("tools/call", {"name": tool, "arguments": args}, timeout)
         if "error" in msg:
@@ -125,9 +150,17 @@ class McpCli:
         res = msg.get("result")
         if not isinstance(res, dict):
             return {"ok": False, "error": "MCP 响应缺少有效的工具结果"}
-        if res.get("isError"):
-            return {"ok": False, "error": res.get("structuredContent", res.get("content"))}
-        return {"ok": True, "result": res.get("structuredContent", res)}
+        body = res.get("structuredContent")
+        if not isinstance(body, dict) or type(body.get("ok")) is not bool:
+            return {"ok": False, "error": "MCP 工具缺少有效的 structuredContent.ok"}
+        ok = body["ok"]
+        if type(res.get("isError")) is not bool or res["isError"] == ok:
+            return {"ok": False, "error": "MCP isError 缺失或与 ok 冲突"}
+        key = "result" if ok else "error"
+        payload = body.get(key)
+        if not isinstance(payload, dict) or ("error" if ok else "result") in body:
+            return {"ok": False, "error": "MCP 工具结果与 ok 不符"}
+        return {"ok": ok, key: payload}
 
     def close(self):
         try:
@@ -147,6 +180,10 @@ def report_failure(tool: str, error: Exception) -> None:
 
 
 RECEIVE_TOOLS = {"uart_read", "uart_exchange", "uart_expect", "uart_expect_send"}
+
+
+def follows_pages(act: dict) -> bool:
+    return act.get("follow_pages") is True and act["tool"] in RECEIVE_TOOLS
 
 
 def next_page(tool: str, result: dict, args: dict, previous_total):
@@ -190,7 +227,7 @@ def run_action(cli: McpCli, act: dict) -> bool:
     tool = act["tool"]
     args = act.get("args", {})
     timeout = act.get("timeout", 120.0)
-    follow = act.get("follow_pages") is True and tool in RECEIVE_TOOLS
+    follow = follows_pages(act)
     total = None
     while True:
         try:
@@ -203,10 +240,10 @@ def run_action(cli: McpCli, act: dict) -> bool:
             try:
                 cursor = next_page(tool, out["result"], args, total)
             except ValueError as e:
-                out.update(ok=False, error=str(e))
+                out = {"ok": False, "error": {"message": str(e), "page": out["result"]}}
         print(json.dumps({"tool": tool, **out}, ensure_ascii=False), flush=follow)
         if cursor is None:
-            return not follow or out["ok"]
+            return out["ok"]
         total = out["result"]["snapshot"]["total_bytes"]
         tool, args = "uart_read", cursor
 
@@ -228,6 +265,7 @@ def main():
         threading.Thread(target=cli._reader, daemon=True).start()
         try:
             init = cli.initialize()
+            cli.check_contract(actions)
         except (OSError, RuntimeError) as e:
             report_failure("initialize", e)
             sys.exit(1)

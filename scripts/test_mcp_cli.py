@@ -16,7 +16,9 @@ class McpCliTest(unittest.TestCase):
         if "id" in request:
             self.client._receive({
                 "id": request["id"],
-                "result": {"structuredContent": {"id": request["id"]}},
+                "result": {"isError": False, "structuredContent": {
+                    "ok": True, "result": {"id": request["id"]},
+                }},
             })
 
     def test_immediate_replies_and_notification(self):
@@ -217,8 +219,75 @@ class McpCliTest(unittest.TestCase):
             self.assertTrue(result["error"])
             self.assertFalse(self.client.pending)
 
+    def test_contract_checked_before_first_write(self):
+        actions = [{"tool": "uart_write"}, {"tool": "uart_exchange", "follow_pages": True}]
+        self.client._request = Mock()
+        tools = [{"name": name, "outputSchema": {"title": "Ser2McpResponseV1"}}
+                 for name in ("uart_write", "uart_exchange", "uart_read")]
+        self.client._request.return_value = {"result": {"tools": tools}}
+        self.client.check_contract(actions)
+        self.client._request.assert_called_once_with("tools/list", {}, timeout=15)
+        for reply in ({"error": {"code": -32601}}, {"result": {"tools": tools[:2]}},
+                      {"result": {"tools": [{"name": "uart_write"}]}}):
+            self.client._request.return_value = reply
+            with self.assertRaisesRegex(RuntimeError, "tools/list"):
+                self.client.check_contract(actions)
+
+    @patch("mcp_cli.sys.argv", ["cli", "mock", '[{"tool":"uart_write"}]'])
+    @patch("mcp_cli.sys.stdout")
+    @patch("mcp_cli.threading.Thread")
+    def test_old_service_stops_before_call(self, _thread, output):
+        self.client._send = Mock(side_effect=lambda req: self.client._receive({
+            "id": req["id"], "result": {"tools": [{"name": "uart_write"}]}
+        }) if "id" in req else None)
+        with patch("mcp_cli.McpCli", return_value=self.client), self.assertRaises(SystemExit) as failure:
+            main()
+        self.assertEqual(failure.exception.code, 1)
+        self.assertEqual([c.args[0]["method"] for c in self.client._send.call_args_list],
+                         ["initialize", "notifications/initialized", "tools/list"])
+        self.assertIn("Ser2McpResponseV1", json.loads(output.write.call_args_list[0].args[0])["error"])
+
+    def test_preflight_rejects_malformed_sequence(self):
+        self.client._request = Mock()
+        for actions in ({}, [{"tool": "uart_write"}, {"tool": []}], [{}]):
+            with self.assertRaisesRegex(RuntimeError, "动作序列"):
+                self.client.check_contract(actions)
+        self.client._request.assert_not_called()
+
+    def test_inconsistent_tool_results_fail_closed(self):
+        for result in (
+            {"isError": True, "structuredContent": {"ok": True, "result": {}}},
+            {"isError": False, "structuredContent": {"ok": False, "error": {}}},
+            {"isError": False, "structuredContent": {"ok": True, "result": {}, "error": {}}},
+            {"isError": False, "structuredContent": {"ok": True, "result": None}},
+            {"isError": False, "structuredContent": {"ok": 1, "result": {}}},
+            {"isError": False, "structuredContent": {"ports": []}},
+            {"structuredContent": {"ok": True, "result": {}}},
+        ):
+            with self.subTest(result=result):
+                self.client._request = Mock(return_value={"result": result})
+                reply = self.client.call("uart_read", {})
+                self.assertFalse(reply["ok"])
+                self.assertTrue(reply["error"])
+
+    def test_nonpaged_errors_stop_and_normal_outcomes_continue(self):
+        act = {"tool": "uart_expect"}
+        for error in ({"code": -32602}, {"code": "invalid_argument", "field": "port"}):
+            calls, lines = self.run_sequence(act, [{"ok": False, "error": error}], exit_code=1)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(lines, [{"tool": "uart_expect", "ok": False, "error": error}])
+        for reason in ("timeout", "device_error"):
+            result = {"matched": False, "reason": reason}
+            calls, lines = self.run_sequence(act, [{"ok": True, "result": result}, {"ok": True}])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(lines[0], {"tool": "uart_expect", "ok": True, "result": result})
+
     def test_reply_before_eof_survives(self):
-        response = {"id": 1, "result": {"isError": True, "structuredContent": {"error": "busy"}}}
+        error = {"code": "port_busy", "stage": "open", "message": "busy", "field": "port",
+                 "written": 0, "consumed_bytes": 0, "chunks": None, "snapshot": None}
+        response = {"id": 1, "result": {
+            "isError": True, "structuredContent": {"ok": False, "error": error},
+        }}
         self.client.proc.stdout = io.StringIO(
             "invalid JSON\n" + json.dumps({"method": "log"}) + "\n"
             + json.dumps(response) + "\n"
@@ -226,7 +295,7 @@ class McpCliTest(unittest.TestCase):
         self.client._send = lambda _: self.client._reader()
         self.assertEqual(
             self.client.call("uart_open", {}, timeout=0.01),
-            {"ok": False, "error": {"error": "busy"}},
+            {"ok": False, "error": error},
         )
         self.assertFalse(self.client.pending)
 
