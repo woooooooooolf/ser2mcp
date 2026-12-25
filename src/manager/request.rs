@@ -1,10 +1,16 @@
 //! 每次 I/O 在准备前绑定连接身份。只有轮到本请求并复核身份后，才可使用驱动。
 use super::*;
+use tokio::sync::OwnedMutexGuard;
 
 /// 一次端口请求。准备文件或排队时只持有身份与中止信号，不延长驱动句柄寿命。
 pub struct PortRequest<'a> {
-    pub(super) manager: &'a SerialManager,
-    pub(super) name: &'a str,
+    manager: &'a SerialManager,
+    pub(super) control: RequestControl,
+}
+
+/// 进入队列后只带走本次请求的信号和选项。阻塞任务不持有端口表。
+pub(super) struct RequestControl {
+    name: String,
     session: Arc<SessionQueue>,
     interrupt: CancellationToken,
     pub(super) status: ReaderStatus,
@@ -22,27 +28,25 @@ impl SerialManager {
         let ports = self.ports.lock().unwrap();
         let active = ports.get(name).ok_or_else(|| not_open(name))?;
         active.ensure_io_allowed()?;
-        let request = PortRequest {
-            manager: self,
-            name,
+        let control = RequestControl {
+            name: name.to_owned(),
             session: active.session.clone(),
             interrupt: active.interrupt.clone(),
             status: active.state.read_error.clone(),
             page_size: PageSize::default(),
-            cancel,
+            // 阻塞操作的外层 Future 被丢弃时只取消本次操作，不影响共用父令牌的其它调用。
+            cancel: cancel.child_token(),
         };
-        request.check()?;
-        Ok(request)
+        drop(ports);
+        control.check()?;
+        Ok(PortRequest {
+            manager: self,
+            control,
+        })
     }
 }
 
-impl PortRequest<'_> {
-    /// 设置这一次读、交换或匹配的返回上限，不影响等待条件。
-    pub fn page_size(mut self, size: PageSize) -> Self {
-        self.page_size = size;
-        self
-    }
-
+impl RequestControl {
     fn device_error(&self) -> IoError {
         let error = self.status.error().unwrap_or_default();
         IoError::new(
@@ -52,7 +56,7 @@ impl PortRequest<'_> {
         )
     }
 
-    pub(crate) fn ensure_writable(&self) -> Result<(), IoError> {
+    pub(super) fn ensure_writable(&self) -> Result<(), IoError> {
         self.check()?;
         if self.status.is_failed() {
             return Err(self.device_error());
@@ -97,7 +101,7 @@ impl PortRequest<'_> {
     }
 
     /// 只包裹可安全丢弃的等待。驱动写入开始后须由持锁方负责记录实际进度。
-    pub(crate) async fn wait<T>(&self, future: impl Future<Output = T>) -> Result<T, IoError> {
+    pub(super) async fn wait<T>(&self, future: impl Future<Output = T>) -> Result<T, IoError> {
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(IoError::new(ErrorCode::Cancelled, ErrorStage::Prepare, "请求已取消")),
@@ -108,7 +112,7 @@ impl PortRequest<'_> {
 
     /// 等待设备锁或文件打开时也能因断线提前退出。锁已就绪时优先允许取回断线数据，
     /// 所有写入者在提交驱动之前仍需检查设备状态。
-    pub(crate) async fn wait_connected<T>(
+    pub(super) async fn wait_connected<T>(
         &self,
         future: impl Future<Output = T>,
     ) -> Result<T, IoError> {
@@ -121,31 +125,100 @@ impl PortRequest<'_> {
         })
         .await?
     }
+}
+
+/// 字段按声明顺序析构。先结算发送进度并释放驱动引用，最后归还队列许可。
+pub(super) struct Operation<T> {
+    pub(super) state: T,
+    pub(super) control: RequestControl,
+    _permit: OwnedMutexGuard<()>,
+}
+
+/// 仅包裹同步工作。排队、等待输入和片间间隔均在异步侧进行。
+pub(crate) async fn blocking<T: Send + 'static>(
+    stage: ErrorStage,
+    work: impl FnOnce() -> Result<T, IoError> + Send + 'static,
+) -> Result<T, IoError> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| {
+        IoError::new(
+            ErrorCode::InternalError,
+            stage,
+            format!("后台任务异常退出，请核对设备状态: {e}"),
+        )
+    })?
+}
+
+impl<T: Send + 'static> Operation<T> {
+    /// 整个操作随驱动调用转移到阻塞线程。外层取消只能请求停止，不会提前解锁。
+    pub(super) async fn run<R: Send + 'static>(
+        mut self,
+        stage: ErrorStage,
+        work: impl FnOnce(&mut T, &RequestControl) -> Result<R, IoError> + Send + 'static,
+    ) -> Result<(Self, R), IoError> {
+        let abort = self.control.cancel.clone().drop_guard();
+        let result = blocking(stage, move || {
+            let result = work(&mut self.state, &self.control)?;
+            Ok((self, result))
+        })
+        .await;
+        abort.disarm();
+        result
+    }
+}
+
+impl PortRequest<'_> {
+    /// 设置这一次读、交换或匹配的返回上限，不影响等待条件。
+    pub fn page_size(mut self, size: PageSize) -> Self {
+        self.control.page_size = size;
+        self
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), IoError> {
+        self.control.ensure_writable()
+    }
 
     // select 只克隆句柄或发布传输状态，绝不在端口表锁内调用驱动。
     pub(super) fn with_active<T>(
         &self,
         select: impl FnOnce(&ActivePort) -> T,
     ) -> Result<T, IoError> {
+        let name = self.control.name.as_str();
         let ports = self.manager.ports.lock().unwrap();
-        let active = ports.get(self.name).ok_or_else(|| not_open(self.name))?;
-        if !Arc::ptr_eq(&self.session, &active.session) {
-            return Err(session_changed(self.name));
+        let active = ports.get(name).ok_or_else(|| not_open(name))?;
+        if !Arc::ptr_eq(&self.control.session, &active.session) {
+            return Err(session_changed(name));
         }
         active.ensure_io_allowed()?;
-        self.check()?;
+        self.control.check()?;
         Ok(select(active))
     }
 
-    pub(super) async fn acquire<T>(
-        &self,
-        select: impl FnOnce(&ActivePort) -> T,
-    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, T), IoError> {
+    pub(super) async fn reserve(&self) -> Result<OwnedMutexGuard<()>, IoError> {
         // Tokio 按 lock_owned 的入队顺序授予许可。等待期间不持表锁或设备句柄。
-        let guard = self
-            .wait_connected(self.session.io.clone().lock_owned())
-            .await?;
-        Ok((guard, self.with_active(select)?))
+        self.control
+            .wait_connected(self.control.session.io.clone().lock_owned())
+            .await
+    }
+
+    pub(super) fn start<T>(
+        self,
+        permit: OwnedMutexGuard<()>,
+        select: impl FnOnce(&ActivePort) -> T,
+    ) -> Result<Operation<T>, IoError> {
+        let state = self.with_active(select)?;
+        Ok(Operation {
+            state,
+            control: self.control,
+            _permit: permit,
+        })
+    }
+
+    pub(super) async fn acquire<T>(
+        self,
+        select: impl FnOnce(&ActivePort) -> T,
+    ) -> Result<Operation<T>, IoError> {
+        let permit = self.reserve().await?;
+        self.start(permit, select)
     }
 
     /// 并发清空实时未读数据与快照。临近提交时复核取消，返回丢弃的逻辑未读字节数。
@@ -155,9 +228,9 @@ impl PortRequest<'_> {
         delivery
             .lock()
             .unwrap()
-            .clear(&ring, || self.stopped())
+            .clear(&ring, || self.control.stopped())
             .ok_or_else(|| {
-                let code = if self.cancel.is_cancelled() {
+                let code = if self.control.cancel.is_cancelled() {
                     ErrorCode::Cancelled
                 } else {
                     ErrorCode::PortClosing
@@ -172,8 +245,14 @@ impl PortRequest<'_> {
 
     /// 只写不等回复，保留短写和刷新失败的进度。
     pub async fn write(self, data: &[u8]) -> Result<usize, IoError> {
-        let (_guard, port) = self.acquire(|active| active.port.clone()).await?;
-        self.ensure_writable()?;
-        write_locked(&port, data, || self.ensure_writable())
+        let op = self.acquire(|active| active.port.clone()).await?;
+        let data = data.to_vec();
+        let (_, written) = op
+            .run(ErrorStage::Write, move |port, control| {
+                control.ensure_writable()?;
+                write_locked(port, &data, || control.ensure_writable())
+            })
+            .await?;
+        Ok(written)
     }
 }

@@ -38,33 +38,53 @@ fn already_open(name: &str) -> IoError {
 }
 
 impl PortConfigPatch {
-    fn apply(self, port: &mut dyn SerialPort, config: &mut PortConfig) -> Result<(), IoError> {
+    fn apply(
+        self,
+        port: &mut dyn SerialPort,
+        config: &mut PortConfig,
+        control: &RequestControl,
+    ) -> Result<(), IoError> {
+        // 一个配置补丁可能包含多次系统调用。停止时保留成功项，不再提交剩余字段。
+        let check = |field| {
+            control.ensure_writable().map_err(|mut error| {
+                error
+                    .message
+                    .push_str("，配置可能已部分生效，请用 uart_available 核对");
+                error.at(ErrorStage::Configure).with_field(field)
+            })
+        };
         if let Some(v) = self.baudrate {
+            check("baudrate")?;
             port.set_baud_rate(v)
                 .map_err(|e| configure_error("baudrate", format!("设置波特率失败: {e}")))?;
             config.baudrate = v;
         }
         if let Some(v) = self.data_bits {
+            check("data_bits")?;
             port.set_data_bits(v)
                 .map_err(|e| configure_error("data_bits", format!("设置数据位失败: {e}")))?;
             config.data_bits = v;
         }
         if let Some(v) = self.parity {
+            check("parity")?;
             port.set_parity(v)
                 .map_err(|e| configure_error("parity", format!("设置校验位失败: {e}")))?;
             config.parity = v;
         }
         if let Some(v) = self.stop_bits {
+            check("stop_bits")?;
             port.set_stop_bits(v)
                 .map_err(|e| configure_error("stop_bits", format!("设置停止位失败: {e}")))?;
             config.stop_bits = v;
         }
         if let Some(v) = self.flow_control {
+            check("flow_control")?;
             port.set_flow_control(v)
                 .map_err(|e| configure_error("flow_control", format!("设置流控失败: {e}")))?;
             config.flow_control = v;
         }
         if let Some(v) = self.read_timeout_ms {
+            check("read_timeout_ms")?;
             port.set_timeout(Duration::from_millis(v))
                 .map_err(|e| configure_error("read_timeout_ms", format!("设置读超时失败: {e}")))?;
             config.read_timeout_ms = v;
@@ -218,17 +238,23 @@ impl PortRequest<'_> {
         self,
         patch: PortConfigPatch,
     ) -> Result<AvailableInfo, IoError> {
-        let (_guard, (port, state)) = self
+        let op = self
             .acquire(|active| (active.port.clone(), active.state.clone()))
             .await?;
-        self.ensure_writable()
-            .map_err(|e| e.at(ErrorStage::Configure))?;
-        let mut config = state.config.lock().unwrap().clone();
-        let result = patch.apply(port.lock().unwrap().as_mut(), &mut config);
-        // 驱动逐个设置字段，后续失败时仍发布已生效值。本连接在许可释放前不会被关闭。
-        *state.config.lock().unwrap() = config;
-        result?;
-        Ok(state.snapshot())
+        let (_, info) = op
+            .run(ErrorStage::Configure, move |(port, state), control| {
+                control
+                    .ensure_writable()
+                    .map_err(|e| e.at(ErrorStage::Configure))?;
+                let mut config = state.config.lock().unwrap().clone();
+                let result = patch.apply(port.lock().unwrap().as_mut(), &mut config, control);
+                // 驱动逐个设置字段，后续失败或外层被丢弃时仍须发布已生效值。
+                *state.config.lock().unwrap() = config;
+                result?;
+                Ok(state.snapshot())
+            })
+            .await?;
+        Ok(info)
     }
 }
 

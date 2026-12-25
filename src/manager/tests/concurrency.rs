@@ -44,6 +44,7 @@ async fn waiting_exchange_protects_its_response_while_other_port_changes_and_clo
     let (other, _) = attach_named(&m, "other", Behavior::Normal, 64);
     let mut exchange = Box::pin(request(&m).exchange(b"GO", 5000, 2, 300_000));
     poll_pending(exchange.as_mut()).await;
+    mock::wait_until(|| *sent.lock().unwrap() == b"GO").await;
     let mut next = Box::pin(request(&m).write(b"NEXT"));
     let mut read = Box::pin(request(&m).read(0, 1, 0));
     poll_pending(next.as_mut()).await;
@@ -132,7 +133,7 @@ async fn close_claim_blocks_consumption_and_reply_before_waking_waiters() {
     let session = m.ports.lock().unwrap()["mock"].session.clone();
     session.closing.store(1, Ordering::SeqCst);
     rx.push(b"READY");
-    assert!(before.stopped());
+    assert!(before.control.stopped());
     assert_eq!(
         before.ensure_writable().unwrap_err().code,
         ErrorCode::PortClosing

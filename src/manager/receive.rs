@@ -25,7 +25,7 @@ impl ReceiveContext {
     /// 输入、截止和读线程退出任一事件都能结束等待。取消和主动关闭由外层优先处理。
     async fn wait_input(
         &self,
-        request: &PortRequest<'_>,
+        request: &RequestControl,
         duration: Duration,
     ) -> Result<(), IoError> {
         request
@@ -41,7 +41,7 @@ impl ReceiveContext {
     }
 
     /// 已收到挂断标志时，给读线程机会完成尾部入环，不延长调用时限。
-    async fn wait_for_tail(request: &PortRequest<'_>, remaining: Duration) -> Result<(), IoError> {
+    async fn wait_for_tail(request: &RequestControl, remaining: Duration) -> Result<(), IoError> {
         if request.status.draining() && !remaining.is_zero() {
             let _ = request
                 .wait(tokio::time::timeout(remaining, request.status.failed()))
@@ -53,7 +53,7 @@ impl ReceiveContext {
     /// 从本次捕获中取第一页。快照的替换与 clear 在同一把锁内排序。
     fn take_read(
         &self,
-        request: &PortRequest<'_>,
+        request: &RequestControl,
         limits: &ReadLimits,
         snapshot: Option<(usize, u64)>,
     ) -> Option<(ReceivePage, u64)> {
@@ -75,7 +75,7 @@ impl ReceiveContext {
     }
 
     // 先读排尾状态，再取当前未读量。回复期间的并发 clear 也必须反映在结果里。
-    fn finish(&self, request: &PortRequest<'_>, page: &mut ReceivePage) -> (Option<String>, bool) {
+    fn finish(&self, request: &RequestControl, page: &mut ReceivePage) -> (Option<String>, bool) {
         let delivery = self.delivery.lock().unwrap();
         let status = request.status.snapshot();
         delivery.refresh(page, self.buffer.stats().0);
@@ -84,7 +84,7 @@ impl ReceiveContext {
 
     fn read_result(
         &self,
-        request: &PortRequest<'_>,
+        request: &RequestControl,
         mut page: ReceivePage,
         reason: ReadReason,
         new_data_observed: bool,
@@ -104,78 +104,10 @@ impl ReceiveContext {
         }
     }
 
-    async fn read_locked(
-        &self,
-        request: &PortRequest<'_>,
-        limits: ReadLimits,
-    ) -> Result<ReadOutcome, IoError> {
-        let idle = Duration::from_millis(limits.idle_ms);
-        let timeout = Duration::from_millis(limits.timeout_ms);
-        let started = Instant::now();
-        let observation = limits
-            .require_revision_after
-            .unwrap_or_else(|| self.buffer.stats_with_revision().2);
-
-        loop {
-            request.check()?;
-            let (len, revision, age) = self.buffer.read_snapshot();
-            let ready = len > 0
-                && limits
-                    .require_revision_after
-                    .is_none_or(|before| before != revision);
-            // 挂断时驱动查询可能永久失败，直接截获已到达的尾部，允许随后按页读取。
-            let idle_ready = if ready && age >= idle && !request.status.is_failed() {
-                match self.port.lock().unwrap().bytes_to_read() {
-                    Ok(n) => n == 0,
-                    Err(_) if request.status.is_failed() => false,
-                    Err(e) => {
-                        return Err(IoError::new(
-                            ErrorCode::ReadFailed,
-                            ErrorStage::Read,
-                            format!("查询串口可读字节数失败: {e}"),
-                        ));
-                    }
-                }
-            } else {
-                false
-            };
-            let remaining = timeout.saturating_sub(started.elapsed());
-            let (reason, snapshot) = if request.status.is_failed() {
-                Self::wait_for_tail(request, remaining).await?;
-                (ReadReason::DeviceError, None)
-            } else if idle_ready {
-                (ReadReason::Idle, Some((len, revision)))
-            } else if ready && len >= limits.max_bytes {
-                (ReadReason::MaxBytes, Some((len, revision)))
-            } else if remaining.is_zero() {
-                (ReadReason::Timeout, None)
-            } else {
-                self.wait_input(request, remaining.min(POLL_INTERVAL))
-                    .await?;
-                continue;
-            };
-            if let Some((page, revision)) = self.take_read(request, &limits, snapshot) {
-                return Ok(self.read_result(request, page, reason, revision != observation));
-            }
-            // 条件成立后又收到字节或被清空，截止时用最新快照结束，不能无限重试。
-            if snapshot.is_some()
-                && started.elapsed() >= timeout
-                && let Some((page, revision)) = self.take_read(request, &limits, None)
-            {
-                return Ok(self.read_result(
-                    request,
-                    page,
-                    ReadReason::Timeout,
-                    revision != observation,
-                ));
-            }
-        }
-    }
-
     /// 读错一旦可见就不再认领新的匹配，原始字节仍可用 uart_read 排空。
     fn try_match<'a>(
         &'a self,
-        request: &PortRequest<'_>,
+        request: &RequestControl,
         prepared: &mut PreparedPattern<'a>,
         options: ExpectOptions,
         deadline: Option<Instant>,
@@ -206,7 +138,7 @@ impl ReceiveContext {
 
     fn reply(
         &self,
-        request: &PortRequest<'_>,
+        request: &RequestControl,
         data: &[u8],
         page: &ReceivePage,
     ) -> Result<usize, IoError> {
@@ -241,6 +173,85 @@ impl ReceiveContext {
     }
 }
 
+impl Operation<ReceiveContext> {
+    async fn read_locked(mut self, limits: ReadLimits) -> Result<ReadOutcome, IoError> {
+        let idle = Duration::from_millis(limits.idle_ms);
+        let timeout = Duration::from_millis(limits.timeout_ms);
+        let started = Instant::now();
+        let observation = limits
+            .require_revision_after
+            .unwrap_or_else(|| self.state.buffer.stats_with_revision().2);
+
+        loop {
+            self.control.check()?;
+            let (len, revision, age) = self.state.buffer.read_snapshot();
+            let ready = len > 0
+                && limits
+                    .require_revision_after
+                    .is_none_or(|before| before != revision);
+            // 挂断时驱动查询可能永久失败，直接截获已到达的尾部，允许随后按页读取。
+            let idle_ready = if ready && age >= idle && !self.control.status.is_failed() {
+                let pending;
+                (self, pending) = self
+                    .run(ErrorStage::Read, |io, control| {
+                        control.check()?;
+                        Ok(io.port.lock().unwrap().bytes_to_read())
+                    })
+                    .await?;
+                match pending {
+                    Ok(n) => n == 0,
+                    Err(_) if self.control.status.is_failed() => false,
+                    Err(e) => {
+                        return Err(IoError::new(
+                            ErrorCode::ReadFailed,
+                            ErrorStage::Read,
+                            format!("查询串口可读字节数失败: {e}"),
+                        ));
+                    }
+                }
+            } else {
+                false
+            };
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let (reason, snapshot) = if self.control.status.is_failed() {
+                ReceiveContext::wait_for_tail(&self.control, remaining).await?;
+                (ReadReason::DeviceError, None)
+            } else if idle_ready {
+                (ReadReason::Idle, Some((len, revision)))
+            } else if ready && len >= limits.max_bytes {
+                (ReadReason::MaxBytes, Some((len, revision)))
+            } else if remaining.is_zero() {
+                (ReadReason::Timeout, None)
+            } else {
+                self.state
+                    .wait_input(&self.control, remaining.min(POLL_INTERVAL))
+                    .await?;
+                continue;
+            };
+            if let Some((page, revision)) = self.state.take_read(&self.control, &limits, snapshot) {
+                return Ok(self.state.read_result(
+                    &self.control,
+                    page,
+                    reason,
+                    revision != observation,
+                ));
+            }
+            // 条件成立后又收到字节或被清空，截止时用最新快照结束，不能无限重试。
+            if snapshot.is_some()
+                && started.elapsed() >= timeout
+                && let Some((page, revision)) = self.state.take_read(&self.control, &limits, None)
+            {
+                return Ok(self.state.read_result(
+                    &self.control,
+                    page,
+                    ReadReason::Timeout,
+                    revision != observation,
+                ));
+            }
+        }
+    }
+}
+
 impl PortRequest<'_> {
     /// 先续取上次未返回的页。没有余页时，等待空闲、未读阈值、超时或断线后截取新快照。
     pub async fn read(
@@ -264,18 +275,20 @@ impl PortRequest<'_> {
     }
 
     async fn read_inner(self, target: ReadTarget<'_>) -> Result<ReadOutcome, IoError> {
-        let (_guard, io) = self.acquire(ReceiveContext::capture).await?;
+        let op = self.acquire(ReceiveContext::capture).await?;
         let cursor = match target {
             ReadTarget::Next(_) => None,
             ReadTarget::Snapshot(id, offset) => Some((id, offset)),
         };
         let resumed = {
-            let mut delivery = io.delivery.lock().unwrap();
-            self.check()?;
-            delivery.resume(&io.buffer, self.page_size, cursor)?
+            let mut delivery = op.state.delivery.lock().unwrap();
+            op.control.check()?;
+            delivery.resume(&op.state.buffer, op.control.page_size, cursor)?
         };
         if let Some(page) = resumed {
-            return Ok(io.read_result(&self, page, ReadReason::Page, false));
+            return Ok(op
+                .state
+                .read_result(&op.control, page, ReadReason::Page, false));
         }
         let ReadTarget::Next(limits) = target else {
             return Err(IoError::new(
@@ -284,7 +297,7 @@ impl PortRequest<'_> {
                 "快照已失效",
             ));
         };
-        io.read_locked(&self, limits)
+        op.read_locked(limits)
             .await
             .map_err(|e| IoError::read(e, 0))
     }
@@ -297,21 +310,24 @@ impl PortRequest<'_> {
         max_bytes: usize,
         timeout_ms: u64,
     ) -> Result<(usize, ReadOutcome), IoError> {
-        let (_guard, io) = self.acquire(ReceiveContext::capture).await?;
-        io.delivery.lock().unwrap().require_drained()?;
-        let revision_before_write = io.buffer.stats_with_revision().2;
-        self.ensure_writable()?;
-        let written = write_locked(&io.port, data, || self.ensure_writable())?;
-        let outcome = io
-            .read_locked(
-                &self,
-                ReadLimits {
-                    idle_ms,
-                    max_bytes,
-                    timeout_ms,
-                    require_revision_after: Some(revision_before_write),
-                },
-            )
+        let op = self.acquire(ReceiveContext::capture).await?;
+        op.state.delivery.lock().unwrap().require_drained()?;
+        let data = data.to_vec();
+        let (op, (revision_before_write, written)) = op
+            .run(ErrorStage::Write, move |io, control| {
+                control.ensure_writable()?;
+                let revision = io.buffer.stats_with_revision().2;
+                let written = write_locked(&io.port, &data, || control.ensure_writable())?;
+                Ok((revision, written))
+            })
+            .await?;
+        let outcome = op
+            .read_locked(ReadLimits {
+                idle_ms,
+                max_bytes,
+                timeout_ms,
+                require_revision_after: Some(revision_before_write),
+            })
             .await
             .map_err(|e| IoError::read(e, written))?;
         Ok((written, outcome))
@@ -344,22 +360,30 @@ impl PortRequest<'_> {
         send: Option<&[u8]>,
         reply: Option<&[u8]>,
     ) -> Result<ExpectOutcome, IoError> {
-        let (_guard, io) = self.acquire(ReceiveContext::capture).await?;
-        io.delivery.lock().unwrap().require_drained()?;
-        let capacity = io.buffer.capacity();
+        let op = self.acquire(ReceiveContext::capture).await?;
+        op.state.delivery.lock().unwrap().require_drained()?;
+        let capacity = op.state.buffer.capacity();
         if pattern.is_empty() || pattern.len() > capacity.min(MAX_PATTERN_SIZE) {
             return Err(IoError::new(ErrorCode::InvalidArgument, ErrorStage::Validate, format!("pattern 长度为 {} 字节，要求非空且不超过 {MAX_PATTERN_SIZE} 字节和当前 buffer_size={capacity} 字节，未发送数据",pattern.len())).with_field("pattern"));
         }
-        // 快速响应可能早于 write/flush 返回，水位必须在发送前建立。
-        let min_position = match options.match_scope {
+        // 水位在实际写入前记录，不能错过比 flush 更快的响应。
+        let watermark = move |io: &ReceiveContext| match options.match_scope {
             MatchScope::Buffer => None,
             MatchScope::New => Some(io.buffer.write_position()),
         };
-        let mut written = 0;
-        if let Some(data) = send {
-            self.ensure_writable()?;
-            written = write_locked(&io.port, data, || self.ensure_writable())?;
-        }
+        let (op, (min_position, mut written)) = if let Some(data) = send {
+            let data = data.to_vec();
+            op.run(ErrorStage::Write, move |io, control| {
+                control.ensure_writable()?;
+                let position = watermark(io);
+                let n = write_locked(&io.port, &data, || control.ensure_writable())?;
+                Ok((position, n))
+            })
+            .await?
+        } else {
+            let position = watermark(&op.state);
+            (op, (position, 0))
+        };
         let source = if reply.is_some() {
             "uart_expect_send"
         } else {
@@ -374,14 +398,15 @@ impl PortRequest<'_> {
             start.checked_add(timeout)
         };
         let mut prepared = PreparedPattern::new(pattern, options.ignore_ansi, min_position);
-        let (mut page, reason) = loop {
-            self.check().map_err(|e| IoError::read(e, written))?;
-            if let Some(page) = io.try_match(&self, &mut prepared, options, deadline, source) {
+        let (io, request) = (&op.state, &op.control);
+        let (page, reason) = loop {
+            request.check().map_err(|e| IoError::read(e, written))?;
+            if let Some(page) = io.try_match(request, &mut prepared, options, deadline, source) {
                 break (page, ExpectReason::Matched);
             }
-            self.check().map_err(|e| IoError::read(e, written))?;
-            if self.status.is_failed() {
-                ReceiveContext::wait_for_tail(&self, timeout.saturating_sub(start.elapsed()))
+            request.check().map_err(|e| IoError::read(e, written))?;
+            if request.status.is_failed() {
+                ReceiveContext::wait_for_tail(request, timeout.saturating_sub(start.elapsed()))
                     .await
                     .map_err(|e| IoError::read(e, written))?;
                 break (io.unmatched(), ExpectReason::DeviceError);
@@ -390,15 +415,26 @@ impl PortRequest<'_> {
             if remaining.is_zero() {
                 break (io.unmatched(), ExpectReason::Timeout);
             }
-            io.wait_input(&self, remaining)
+            io.wait_input(request, remaining)
                 .await
                 .map_err(|e| IoError::read(e, written))?;
         };
         let matched = reason == ExpectReason::Matched;
-        if matched && let Some(data) = reply {
-            written = io.reply(&self, data, &page)?;
-        }
-        let (read_error, draining) = io.finish(&self, &mut page);
+        let (op, mut page) = if matched && let Some(data) = reply {
+            let data = data.to_vec();
+            // 回复失败时先恢复快照的未交付位置，后续同口读取才可入场。
+            let (op, (n, page)) = op
+                .run(ErrorStage::Reply, move |io, control| {
+                    let n = io.reply(control, &data, &page)?;
+                    Ok((n, page))
+                })
+                .await?;
+            written = n;
+            (op, page)
+        } else {
+            (op, page)
+        };
+        let (read_error, draining) = op.state.finish(&op.control, &mut page);
         Ok(ExpectOutcome {
             matched,
             page,

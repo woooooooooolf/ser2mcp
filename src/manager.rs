@@ -35,6 +35,8 @@ pub use delivery::{DEFAULT_PAGE_BYTES, MAX_PAGE_BYTES, PageSize, ReceivePage, Sn
 mod receive;
 mod request;
 pub use request::PortRequest;
+pub(crate) use request::blocking;
+use request::{Operation, RequestControl};
 use tokio_util::sync::CancellationToken;
 mod session;
 #[cfg(test)]

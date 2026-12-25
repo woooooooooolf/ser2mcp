@@ -1,5 +1,29 @@
 use super::*;
+use std::cell::Cell;
 use std::io;
+use std::sync::mpsc;
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockAt {
+    Flush,
+    Query,
+    SetBaud,
+    ShortWrite,
+}
+
+pub(crate) struct BlockedPort {
+    pub sent: Arc<Mutex<Vec<u8>>>,
+    pub rx: Arc<RingBuf>,
+    pub entered: oneshot::Receiver<()>,
+    pub release: mpsc::Sender<()>,
+}
+
+struct DriverGate {
+    point: BlockAt,
+    entered: Cell<Option<oneshot::Sender<()>>>,
+    release: mpsc::Receiver<()>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Behavior {
@@ -17,12 +41,33 @@ pub(crate) enum Behavior {
 
 struct FakePort {
     name: String,
+    gate: Option<DriverGate>,
     trigger: AtomicBool,
     sent: Arc<Mutex<Vec<u8>>>,
     behavior: Behavior,
     buf: Arc<RingBuf>,
     status: ReaderStatus,
     interrupt_after_first_chunk: Option<CancellationToken>,
+}
+
+impl FakePort {
+    // 模拟一次同步驱动调用。即使 Tokio 的唯一工作线程被意外卡死，OS 超时也会释放它。
+    fn pause(&self, point: BlockAt) -> bool {
+        let Some(gate) = self.gate.as_ref().filter(|gate| gate.point == point) else {
+            return false;
+        };
+        let Some(entered) = gate.entered.take() else {
+            return false;
+        };
+        if entered.send(()).is_ok() {
+            assert_ne!(
+                gate.release.recv_timeout(Duration::from_secs(8)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "驱动门闩未释放，运行时可能被阻塞"
+            );
+        }
+        true
+    }
 }
 
 impl io::Read for FakePort {
@@ -33,6 +78,7 @@ impl io::Read for FakePort {
 
 impl io::Write for FakePort {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let short = self.pause(BlockAt::ShortWrite);
         let mut sent = self.sent.lock().unwrap();
         if !sent.is_empty()
             && let Some(signal) = &self.interrupt_after_first_chunk
@@ -44,6 +90,7 @@ impl io::Write for FakePort {
             return Ok(n);
         }
         let n = match self.behavior {
+            _ if short => 2.min(data.len()),
             Behavior::ShortThenError if !sent.is_empty() => {
                 return Err(io::Error::other("simulated timeout"));
             }
@@ -64,6 +111,7 @@ impl io::Write for FakePort {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.pause(BlockAt::Flush);
         if self.behavior == Behavior::FlushError {
             Err(io::Error::other("simulated flush failure"))
         } else {
@@ -78,6 +126,7 @@ impl SerialPort for FakePort {
     }
 
     fn bytes_to_read(&self) -> serialport::Result<u32> {
+        self.pause(BlockAt::Query);
         if self.behavior == Behavior::QueryError {
             return Err(serialport::Error::new(
                 serialport::ErrorKind::NoDevice,
@@ -118,6 +167,7 @@ impl SerialPort for FakePort {
     }
 
     fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+        self.pause(BlockAt::SetBaud);
         Ok(())
     }
 
@@ -214,7 +264,15 @@ pub(crate) fn attach_named(
     behavior: Behavior,
     capacity: usize,
 ) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
-    attach_inner(m, name, behavior, capacity, CancellationToken::new(), None)
+    attach_inner(
+        m,
+        name,
+        behavior,
+        capacity,
+        CancellationToken::new(),
+        None,
+        None,
+    )
 }
 
 // 第一片正常，第二片返回短写时，同步发布读错并触发客户端令牌或关闭令牌。
@@ -224,7 +282,40 @@ pub(crate) fn attach_with_interruption(
 ) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
     let interrupt = CancellationToken::new();
     let signal = client.unwrap_or_else(|| interrupt.clone());
-    attach_inner(m, "mock", Behavior::Normal, 128, interrupt, Some(signal))
+    attach_inner(
+        m,
+        "mock",
+        Behavior::Normal,
+        128,
+        interrupt,
+        Some(signal),
+        None,
+    )
+}
+
+pub(crate) fn attach_blocked(m: &SerialManager, point: BlockAt, behavior: Behavior) -> BlockedPort {
+    let (ready, entered) = oneshot::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = DriverGate {
+        point,
+        entered: Cell::new(Some(ready)),
+        release: wait,
+    };
+    let (sent, rx) = attach_inner(
+        m,
+        "mock",
+        behavior,
+        128,
+        CancellationToken::new(),
+        None,
+        Some(gate),
+    );
+    BlockedPort {
+        sent,
+        rx,
+        entered,
+        release,
+    }
 }
 
 fn attach_inner(
@@ -234,11 +325,13 @@ fn attach_inner(
     capacity: usize,
     interrupt: CancellationToken,
     interrupt_after_first_chunk: Option<CancellationToken>,
+    gate: Option<DriverGate>,
 ) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
     let buf = RingBuf::new(capacity);
     let sent = Arc::new(Mutex::new(vec![]));
     let status = ReaderStatus::default();
     let fp = FakePort {
+        gate,
         interrupt_after_first_chunk,
         name: name.into(),
         status: status.clone(),
@@ -289,4 +382,15 @@ pub(crate) async fn wait_for_requests(m: &SerialManager, number: usize) {
         }
         tokio::task::yield_now().await;
     }
+}
+
+// 首次挂起只能证明任务已提交。暂停外层 Future，等待阻塞线程真正完成约定的工作。
+pub(super) async fn wait_until(mut observed: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !observed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("驱动未到达预期的同步点");
 }

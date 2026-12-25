@@ -165,9 +165,12 @@ impl Ser2Mcp {
     }
 
     async fn uart_list_ports(self, _: EmptyArgs, _: CancellationToken) -> ToolResult<Ports> {
-        Ok(Ports {
-            ports: self.manager.list_ports()?,
+        manager::blocking(ErrorStage::List, move || {
+            Ok(Ports {
+                ports: self.manager.list_ports()?,
+            })
         })
+        .await
     }
 
     async fn uart_open(

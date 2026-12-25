@@ -1,6 +1,7 @@
 use super::mock::{Behavior, attach};
 use super::*;
 
+mod blocking;
 mod concurrency;
 mod reception;
 
@@ -141,8 +142,10 @@ async fn dropping_a_sender_publishes_final_state() {
     let mut tx =
         Box::pin(request(&m).send_chunks(std::iter::once(Ok(b"abc".to_vec())), 3, 2000, None));
     poll_pending(tx.as_mut()).await;
+    mock::wait_until(|| m.available("mock").send.chunks == 1).await;
     assert!(m.available("mock").send.active);
     drop(tx);
+    drop(hold_queue(&m, "mock").await);
     let p = m.available("mock").send;
     assert!(!p.active);
     assert_eq!(p.last_reason.as_deref(), Some("cancelled"));
@@ -471,6 +474,7 @@ async fn cancelled_exchange_retains_late_bytes_and_discloses_prior_write() {
             .exchange(b"GO", 0, 1, 5000),
     );
     poll_pending(op.as_mut()).await;
+    mock::wait_until(|| *sent.lock().unwrap() == b"GO").await;
     cancel.cancel();
     rx.push(b"OK");
     let err = op.await.unwrap_err();
@@ -513,6 +517,7 @@ async fn cancelled_active_file_preserves_progress_without_reading_next_chunk() {
             .send_chunks(chunks, 6, 0, None),
     );
     poll_pending(op.as_mut()).await;
+    mock::wait_until(|| m.available("mock").send.chunks == 1).await;
     cancel.cancel();
     let result = op.await.unwrap();
     assert_eq!(result.reason, "cancelled");
@@ -560,7 +565,7 @@ async fn file_change_returns_failed_transfer_with_real_progress() {
             let chunks = ChunkIter::new(File::open(&path).unwrap(), mode, 4, 8);
             let mut sending = Box::pin(request(&m).send_file(chunks, 0, None));
             poll_pending(sending.as_mut()).await;
-            assert_eq!(m.available("mock").send.chunks, 1);
+            mock::wait_until(|| m.available("mock").send.chunks == 1).await;
             if grow {
                 writer.write_all(b"IJKL").unwrap();
             } else {

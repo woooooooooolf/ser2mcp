@@ -277,6 +277,7 @@ async fn disconnect_during_command_wait_preserves_written_and_held_tail() {
     let (sent, rx) = attach(&m, Behavior::Normal);
     let mut op = Box::pin(request(&m).expect(Some(b"GO"), b"DONE", expect_options(300_000)));
     poll_pending(op.as_mut()).await;
+    mock::wait_until(|| *sent.lock().unwrap() == b"GO").await;
     rx.push(b"part");
     disconnect(&m, "mock");
     let out = prompt(op).await.unwrap();
@@ -323,7 +324,7 @@ async fn disconnect_stops_queued_io_and_prevents_new_writes() {
 async fn early_hangup_blocks_reply_before_last_bytes_are_published() {
     let m = SerialManager::new();
     let (sent, rx) = attach(&m, Behavior::Normal);
-    let status = request(&m).status;
+    let status = request(&m).control.status;
     let mut waiting = Box::pin(request(&m).expect_send(b"READY", b"NO", expect_options(60_000)));
     poll_pending(waiting.as_mut()).await;
     status.begin_hangup();
@@ -358,7 +359,7 @@ async fn cancellation_and_clear_observe_delivery_commit_order() {
         delivery
             .lock()
             .unwrap()
-            .clear(&rx, || old.stopped())
+            .clear(&rx, || old.control.stopped())
             .is_none()
     );
     assert_eq!(old.clear().unwrap_err().code, ErrorCode::Cancelled);
@@ -375,7 +376,7 @@ async fn cancellation_and_clear_observe_delivery_commit_order() {
 async fn zero_timeout_distinguishes_pending_hangup_tail_from_final_empty() {
     let m = SerialManager::new();
     let (_, rx) = attach(&m, Behavior::Normal);
-    let status = request(&m).status;
+    let status = request(&m).control.status;
     status.begin_hangup();
     let early = request(&m).read(0, 1, 0).await.unwrap();
     assert_eq!(early.reason, ReadReason::DeviceError);

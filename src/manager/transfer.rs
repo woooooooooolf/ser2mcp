@@ -83,7 +83,8 @@ struct Transfer {
     state: Arc<SendState>,
     accepted_bytes: u64,
     completed_chunks: u64,
-    reason: EndReason,
+    reason: Option<EndReason>,
+    status: ReaderStatus,
 }
 
 #[derive(Clone, Copy)]
@@ -109,27 +110,33 @@ impl EndReason {
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        self.state.finish(
-            self.reason.as_str(),
-            self.accepted_bytes,
-            self.completed_chunks,
-        );
+        // 等待方被丢弃时也要结算在途操作。尚无明确终态时，断线优先于取消。
+        let reason = self.reason.unwrap_or_else(|| {
+            if self.status.is_failed() {
+                EndReason::DeviceError
+            } else {
+                EndReason::Cancelled
+            }
+        });
+        self.state
+            .finish(reason.as_str(), self.accepted_bytes, self.completed_chunks);
     }
 }
 
 impl Transfer {
-    fn start(state: &Arc<SendState>, total: u64) -> Self {
-        state.begin(total);
+    fn start(port: &PortState, total: u64) -> Self {
+        port.send.begin(total);
         Self {
-            state: state.clone(),
+            state: port.send.clone(),
+            status: port.read_error.clone(),
             accepted_bytes: 0,
             completed_chunks: 0,
-            reason: EndReason::Cancelled,
+            reason: None,
         }
     }
 
     fn fail(&mut self, mut error: IoError) -> IoError {
-        self.reason = EndReason::Error;
+        self.reason = Some(EndReason::Error);
         error.message = format!(
             "{}（累计驱动已接受 {} 字节，完成 {} 片）",
             error.message, self.accepted_bytes, self.completed_chunks
@@ -139,11 +146,11 @@ impl Transfer {
         error
     }
 
-    fn cancelled(&self, request: &PortRequest<'_>) -> bool {
+    fn cancelled(&self, request: &RequestControl) -> bool {
         self.state.is_cancelled() || request.stopped()
     }
 
-    fn stop_reason(&self, request: &PortRequest<'_>) -> Option<EndReason> {
+    fn stop_reason(&self, request: &RequestControl) -> Option<EndReason> {
         if request.status.is_failed() {
             Some(EndReason::DeviceError)
         } else if self.cancelled(request) {
@@ -158,7 +165,7 @@ impl Transfer {
         gap: Duration,
         started: Instant,
         limit: Option<Duration>,
-        request: &PortRequest<'_>,
+        request: &RequestControl,
     ) -> Option<EndReason> {
         if gap.is_zero() {
             // 同步读文件和驱动写入之间提供调度点，单工作线程也能处理查询和取消。
@@ -190,6 +197,71 @@ impl Transfer {
     }
 }
 
+/// 一个阻塞任务只做一次读片及对应的写入与进度结算，不占用线程等待片间间隔。
+struct SendJob<I> {
+    transfer: Transfer,
+    port: PortHandle,
+    buffer: Arc<RingBuf>,
+    chunks: I,
+}
+
+impl<I: Iterator<Item = Result<Vec<u8>, IoError>>> SendJob<I> {
+    fn step(
+        &mut self,
+        control: &RequestControl,
+        started: Instant,
+        limit: Option<Duration>,
+    ) -> Result<Option<EndReason>, IoError> {
+        let tx = &mut self.transfer;
+        if let Some(reason) = tx.stop_reason(control) {
+            return Ok(Some(reason));
+        }
+        let chunk = self.chunks.next();
+        // 读取慢文件或检查 EOF 期间也可能断开，不能发送这一片或误报完成。
+        if let Some(reason) = tx.stop_reason(control) {
+            return Ok(Some(reason));
+        }
+        let Some(chunk) = chunk else {
+            return Ok(Some(EndReason::Completed));
+        };
+        let chunk = chunk.map_err(|error| tx.fail(error))?;
+        if limit.is_some_and(|t| started.elapsed() >= t) {
+            return Ok(Some(EndReason::DurationLimit));
+        }
+        match write_locked(&self.port, &chunk, || {
+            control.ensure_writable()?;
+            if tx.state.is_cancelled() {
+                return Err(IoError::new(
+                    ErrorCode::Cancelled,
+                    ErrorStage::Write,
+                    "文件发送已取消",
+                ));
+            }
+            Ok(())
+        }) {
+            Ok(n) => {
+                tx.accepted_bytes += n as u64;
+                tx.completed_chunks += 1;
+                tx.state.update(tx.accepted_bytes, tx.completed_chunks);
+                Ok(None)
+            }
+            Err(e) => {
+                tx.accepted_bytes += e.written;
+                match e.code {
+                    ErrorCode::DeviceDisconnected => Ok(Some(EndReason::DeviceError)),
+                    ErrorCode::PortClosing | ErrorCode::Cancelled => {
+                        // 短写后若同时观察到断线，统一按发送检查点排序。
+                        Ok(Some(
+                            tx.stop_reason(control).unwrap_or(EndReason::Cancelled),
+                        ))
+                    }
+                    _ => Err(tx.fail(e)),
+                }
+            }
+        }
+    }
+}
+
 impl PortRequest<'_> {
     /// 按打开时的原始长度发送文件。发送开始后，取消和时限在分片或间隔检查点生效。
     /// 读取或写入失败保留驱动已接受量与已成功刷新的片数。
@@ -206,12 +278,12 @@ impl PortRequest<'_> {
 
     pub(super) async fn send_chunks(
         self,
-        chunks: impl Iterator<Item = Result<Vec<u8>, IoError>>,
+        chunks: impl Iterator<Item = Result<Vec<u8>, IoError>> + Send + 'static,
         total_bytes: u64,
         gap_ms: u64,
         max_duration_ms: Option<u64>,
     ) -> Result<SendFileOutcome, IoError> {
-        let (guard, ()) = self.acquire(|_| ()).await?;
+        let guard = self.reserve().await?;
         self.send_locked(guard, chunks, total_bytes, gap_ms, max_duration_ms)
             .await
     }
@@ -223,9 +295,10 @@ impl PortRequest<'_> {
         gap_ms: u64,
         max_duration_ms: Option<u64>,
     ) -> Result<SendFileOutcome, IoError> {
-        let (guard, ()) = self.acquire(|_| ()).await?;
+        let guard = self.reserve().await?;
+        self.with_active(|_| ())?;
         self.ensure_writable()?;
-        let chunks = self.wait_connected(prepare).await??;
+        let chunks = self.control.wait_connected(prepare).await??;
         // 准备完成和断线可能同时就绪。已知离线时保留上一笔传输的进度。
         self.ensure_writable()?;
         let total = chunks.raw_bytes();
@@ -235,91 +308,62 @@ impl PortRequest<'_> {
 
     async fn send_locked(
         self,
-        _guard: tokio::sync::OwnedMutexGuard<()>,
-        mut chunks: impl Iterator<Item = Result<Vec<u8>, IoError>>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        chunks: impl Iterator<Item = Result<Vec<u8>, IoError>> + Send + 'static,
         total_bytes: u64,
         gap_ms: u64,
         max_duration_ms: Option<u64>,
     ) -> Result<SendFileOutcome, IoError> {
         // 在端口表内复核关闭与身份，同时发布 active，防止 close 漏掉刚启动的传输。
-        let (port, buffer, mut transfer) = self.with_active(|active| {
-            (
-                active.port.clone(),
-                active.state.buffer.clone(),
-                Transfer::start(&active.state.send, total_bytes),
-            )
+        let mut op = self.start(guard, |active| SendJob {
+            transfer: Transfer::start(&active.state, total_bytes),
+            port: active.port.clone(),
+            buffer: active.state.buffer.clone(),
+            chunks,
         })?;
-        let overflow_before = buffer.stats().1;
+        let overflow_before = op.state.buffer.stats().1;
         let started = Instant::now();
         let limit = max_duration_ms.map(Duration::from_millis);
         let gap = Duration::from_millis(gap_ms);
-        transfer.reason = loop {
-            if let Some(reason) = transfer.stop_reason(&self) {
+        let reason = loop {
+            if let Some(reason) = op.state.transfer.stop_reason(&op.control) {
                 break reason;
             }
-            let chunk = chunks.next();
-            // 读取慢文件或检查 EOF 期间也可能断开，不能发送这一片或误报完成。
-            if let Some(reason) = transfer.stop_reason(&self) {
+            let end;
+            (op, end) = op
+                .run(ErrorStage::FileRead, move |job, control| {
+                    let end = job.step(control, started, limit)?;
+                    // 工作线程已确认的终态不能依赖外层再次轮询才写回。
+                    job.transfer.reason = end;
+                    Ok(end)
+                })
+                .await?;
+            if let Some(reason) = end {
                 break reason;
-            }
-            let Some(chunk) = chunk else {
-                break EndReason::Completed;
-            };
-            let chunk = chunk.map_err(|error| transfer.fail(error))?;
-            if limit.is_some_and(|t| started.elapsed() >= t) {
-                break EndReason::DurationLimit;
-            }
-            match write_locked(&port, &chunk, || {
-                self.ensure_writable()?;
-                if transfer.state.is_cancelled() {
-                    return Err(IoError::new(
-                        ErrorCode::Cancelled,
-                        ErrorStage::Write,
-                        "文件发送已取消",
-                    ));
-                }
-                Ok(())
-            }) {
-                Ok(n) => {
-                    transfer.accepted_bytes += n as u64;
-                    transfer.completed_chunks += 1;
-                    transfer
-                        .state
-                        .update(transfer.accepted_bytes, transfer.completed_chunks);
-                }
-                Err(e) => {
-                    transfer.accepted_bytes += e.written;
-                    match e.code {
-                        ErrorCode::DeviceDisconnected => break EndReason::DeviceError,
-                        ErrorCode::PortClosing | ErrorCode::Cancelled => {
-                            // 通用写入检查先看取消。短写后若同时观察到断线，统一按发送检查点排序。
-                            break transfer.stop_reason(&self).unwrap_or(EndReason::Cancelled);
-                        }
-                        _ => return Err(transfer.fail(e)),
-                    }
-                }
             }
             tokio::select! {
                 biased;
-                _ = self.status.failed() => break EndReason::DeviceError,
-                reason = transfer.wait_gap(gap, started, limit, &self) => {
+                _ = op.control.status.failed() => break EndReason::DeviceError,
+                reason = op.state.transfer.wait_gap(gap, started, limit, &op.control) => {
                     if let Some(reason) = reason {
                         break reason;
                     }
                 }
             }
         };
-        let overflow_total = buffer.stats().1;
+        let transfer = &mut op.state.transfer;
+        transfer.reason = Some(reason);
+        let overflow_total = op.state.buffer.stats().1;
         Ok(SendFileOutcome {
-            reason: transfer.reason.as_str().into(),
+            reason: reason.as_str().into(),
             raw_bytes: total_bytes,
             sent_bytes: transfer.accepted_bytes,
             chunks: transfer.completed_chunks,
             elapsed_ms: started.elapsed().as_millis() as u64,
             overflow_delta: overflow_total.saturating_sub(overflow_before),
             overflow_total,
-            device_error: if matches!(transfer.reason, EndReason::DeviceError) {
-                self.status.error()
+            device_error: if matches!(reason, EndReason::DeviceError) {
+                op.control.status.error()
             } else {
                 None
             },
@@ -359,9 +403,10 @@ mod tests {
             let mut tx = Box::pin(request.send_chunks(chunks, 6, gap, None));
             tokio::select! {
                 biased;
-                _ = &mut tx => panic!("应停在首片后的等待点"),
+                _ = &mut tx => panic!("首片不应在本次轮询中完成整个传输"),
                 _ = std::future::ready(()) => {}
             }
+            mock::wait_until(|| m.available("mock").send.chunks == 1).await;
             disconnect(&m, "mock");
             let outcome = tokio::time::timeout(Duration::from_secs(1), tx)
                 .await
@@ -432,8 +477,9 @@ mod tests {
         for chunk in [None, Some(Ok(vec![1]))] {
             let m = SerialManager::new();
             let (sent, _) = attach(&m, Behavior::Normal);
-            let chunks = std::iter::from_fn(|| {
-                disconnect(&m, "mock");
+            let status = m.ports.lock().unwrap()["mock"].state.read_error.clone();
+            let chunks = std::iter::from_fn(move || {
+                status.fail("mock disconnected".into());
                 chunk.clone()
             });
             let out = m
