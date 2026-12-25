@@ -817,7 +817,7 @@ impl Ser2Mcp {
             ));
         }
         let (file, total_bytes) = open_send_file(&args.path)?;
-        let chunks = sendfile::ChunkIter::new(file, options.mode, options.chunk_size);
+        let chunks = sendfile::ChunkIter::new(file, options.mode, options.chunk_size, total_bytes);
         let result = self
             .manager
             .send_file(

@@ -142,48 +142,72 @@ pub struct ChunkIter {
     line_pos: usize,
     /// base64 模式下尚未凑满 3 字节的尾部，跨原始文件分片保留。
     base64_tail: Vec<u8>,
-    buf: Vec<u8>,
+    raw_bytes: u64,
+    remaining: u64,
     done: bool,
 }
 
 impl ChunkIter {
     /// 创建分片迭代器（`chunk_size` 限制在 1..=`MAX_CHUNK_SIZE`）。
-    pub fn new(file: File, mode: SendMode, chunk_size: usize) -> Self {
+    /// raw_bytes 必须来自打开时的同一文件句柄。文件指针应在起点。
+    pub fn new(file: File, mode: SendMode, chunk_size: usize, raw_bytes: u64) -> Self {
         let chunk_size = chunk_size.clamp(1, MAX_CHUNK_SIZE);
         Self {
             file,
             mode,
-            chunk_size: chunk_size.max(1),
+            chunk_size,
             line_pos: 0,
             base64_tail: Vec::with_capacity(2),
-            buf: Vec::with_capacity(chunk_size),
+            raw_bytes,
+            remaining: raw_bytes,
             done: false,
         }
     }
 
-    /// 读满 `chunk_size` 字节；EOF 时返回已读部分，全空（文件读完）返回 `None`。
+    /// 打开句柄时约定的原始长度。
+    pub fn raw_bytes(&self) -> u64 {
+        self.raw_bytes
+    }
+
+    // 首片前复核排队期间的变动。最后一片后检查 EOF，绝不把约定范围外的字节送给驱动。
     fn read_full(&mut self) -> Result<Option<Vec<u8>>, String> {
-        self.buf.clear();
-        let mut tmp = [0u8; 4096];
-        loop {
-            if self.buf.len() >= self.chunk_size {
-                break;
-            }
-            let want = (self.chunk_size - self.buf.len()).min(tmp.len());
-            let n = self
+        if self.remaining == self.raw_bytes || self.remaining == 0 {
+            let len = self
                 .file
-                .read(&mut tmp[..want])
-                .map_err(|e| format!("读取文件失败: {e}"))?;
-            if n == 0 {
-                break; // EOF
+                .metadata()
+                .map_err(|e| format!("复核文件长度失败: {e}"))?
+                .len();
+            if len != self.raw_bytes {
+                return Err(format!(
+                    "源文件长度变化，预期 {} 字节，当前 {len} 字节",
+                    self.raw_bytes
+                ));
             }
-            self.buf.extend_from_slice(&tmp[..n]);
         }
-        if self.buf.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(std::mem::take(&mut self.buf)))
+        if self.remaining == 0 {
+            // 某些系统伪文件报告为零长度普通文件，实际仍能读到内容。
+            let mut extra = [0];
+            if self
+                .file
+                .read(&mut extra)
+                .map_err(|e| format!("检查文件结尾失败: {e}"))?
+                != 0
+            {
+                return Err(format!("源文件内容超过约定的 {} 字节", self.raw_bytes));
+            }
+            return Ok(None);
         }
+        let n = self.remaining.min(self.chunk_size as u64) as usize;
+        let mut data = vec![0; n];
+        self.file.read_exact(&mut data).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                format!("源文件提前结束，预期 {} 字节", self.raw_bytes)
+            } else {
+                format!("读取文件失败: {e}")
+            }
+        })?;
+        self.remaining -= n as u64;
+        Ok(Some(data))
     }
 
     /// 对不含 padding 的完整 base64 输入编码并按行宽断行。
@@ -300,7 +324,7 @@ mod tests {
 
     fn chunks_of(data: &[u8], mode: SendMode, chunk_size: usize) -> Vec<Vec<u8>> {
         let (f, path) = tempfile_with(data);
-        let out: Vec<Vec<u8>> = ChunkIter::new(f, mode, chunk_size)
+        let out: Vec<Vec<u8>> = ChunkIter::new(f, mode, chunk_size, data.len() as u64)
             .map(|c| c.unwrap())
             .collect();
         let _ = std::fs::remove_file(&path);
@@ -370,11 +394,38 @@ mod tests {
     #[test]
     fn empty_file_produces_nothing() {
         let (f, path) = tempfile_with(b"");
-        assert_eq!(ChunkIter::new(f, SendMode::Base64, 256).count(), 0);
+        assert_eq!(ChunkIter::new(f, SendMode::Base64, 256, 0).count(), 0);
         let (f, path2) = tempfile_with(b"");
-        assert_eq!(ChunkIter::new(f, SendMode::Text, 256).count(), 0);
+        assert_eq!(ChunkIter::new(f, SendMode::Text, 256, 0).count(), 0);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&path2);
+    }
+
+    #[test]
+    fn changing_file_length_rejects_growth_and_early_eof() {
+        for mode in [SendMode::Text, SendMode::Base64] {
+            for grow in [false, true] {
+                let (file, path) = tempfile_with(b"ABCDEFGH");
+                let mut writer = File::options().write(true).open(&path).unwrap();
+                let mut chunks = ChunkIter::new(file, mode, 4, 8);
+                let first = chunks.next().unwrap().unwrap();
+                assert_eq!(first.len(), 4);
+                if grow {
+                    writer.seek(std::io::SeekFrom::End(0)).unwrap();
+                    writer.write_all(b"IJKL").unwrap();
+                } else {
+                    writer.set_len(4).unwrap();
+                }
+                drop(writer);
+                let rest: Vec<_> = chunks.collect();
+                let _ = std::fs::remove_file(path);
+                assert!(
+                    matches!(rest.last(), Some(Err(_))),
+                    "{mode:?} grow={grow} {rest:?}"
+                );
+                assert!(rest.iter().flatten().map(Vec::len).sum::<usize>() <= 4);
+            }
+        }
     }
 
     #[test]
