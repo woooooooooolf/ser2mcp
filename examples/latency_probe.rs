@@ -9,17 +9,20 @@
 //! cargo run --locked --release --example latency_probe -- bench  COM27 [baudrate] [idle_ms] [iters] [read_timeout_ms]
 //! # read_timeout_ms 缺省时使用 ser2mcp 服务端默认值，也可显式传入（如 100 / 1000）做对比
 //! cargo run --locked --release --example latency_probe -- benchw COM27 [iters]            # 只测 uart_write 路径
-//! # 默认: COM27 115200 idle_ms=300 iters=5
+//! # 必须指定端口，探针会向设备发送 Linux shell 命令并清除打开时的旧输入。
+//! # 省略可选项时使用 115200、idle_ms=300，普通模式 5 轮，bench/benchw 30 轮。
+//! # iters 允许 1..=1000000。默认运行与探针同一构建目录下的服务，可用
+//! # CARGO_BIN_EXE_ser2mcp 指定路径。启动后先检查服务版本及所需工具的输出契约。
 //! ```
-use std::{
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::{path::PathBuf, time::Instant};
 
+use anyhow::{Context, ensure};
 use rmcp::{
-    ClientHandler, RmcpError, ServiceExt, model::CallToolRequestParams,
+    ClientHandler, RmcpError, ServiceExt,
+    model::{CallToolRequestParams, Tool},
     transport::TokioChildProcess,
 };
+use ser2mcp::manager;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -28,28 +31,130 @@ struct TestClient;
 
 impl ClientHandler for TestClient {}
 
-fn server_bin() -> PathBuf {
-    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_ser2mcp") {
-        return PathBuf::from(p);
-    }
-    let suffix = if cfg!(windows) { ".exe" } else { "" };
-    let name = format!("ser2mcp{suffix}");
-    let release = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("release")
-        .join(&name);
-    if release.exists() {
-        return release;
-    }
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("debug")
-        .join(name)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Probe,
+    Bench,
+    BenchWrite,
 }
 
-async fn connect() -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, TestClient>> {
-    let bin = server_bin();
-    println!("启动 ser2mcp: {}", bin.display());
+impl Mode {
+    fn tools(self) -> &'static [&'static str] {
+        match self {
+            Self::Probe => &[
+                "uart_list_ports",
+                "uart_open",
+                "uart_available",
+                "uart_exchange",
+                "uart_write",
+                "uart_read",
+                "uart_close",
+            ],
+            Self::Bench => &["uart_open", "uart_exchange", "uart_close"],
+            Self::BenchWrite => &["uart_open", "uart_write", "uart_close"],
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Options<'a> {
+    mode: Mode,
+    port: &'a str,
+    baudrate: u32,
+    idle_ms: u64,
+    iters: usize,
+    read_timeout_ms: Option<u64>,
+}
+
+fn number(value: &str, name: &str, min: u64, max: u64) -> anyhow::Result<u64> {
+    let n = value
+        .parse::<u64>()
+        .with_context(|| format!("{name} 需要整数，收到 {value:?}"))?;
+    ensure!(
+        (min..=max).contains(&n),
+        "{name} 要求 {min}..={max}，收到 {value:?}"
+    );
+    Ok(n)
+}
+
+fn parse_args(args: &[String]) -> anyhow::Result<Options<'_>> {
+    let (mode, rest) = match args.split_first() {
+        Some((flag, rest)) if flag == "bench" => (Mode::Bench, rest),
+        Some((flag, rest)) if flag == "benchw" => (Mode::BenchWrite, rest),
+        _ => (Mode::Probe, args),
+    };
+    let (port, params) = rest.split_first().context("缺少端口")?;
+    ensure!(
+        !port.is_empty()
+            && port.trim() == port
+            && !port.starts_with('-')
+            && !port.contains(char::is_control),
+        "请明确指定非空串口名称"
+    );
+    let mut options = Options {
+        mode,
+        port,
+        baudrate: manager::DEFAULT_BAUDRATE,
+        idle_ms: manager::DEFAULT_IDLE_MS,
+        iters: if mode == Mode::Probe { 5 } else { 30 },
+        read_timeout_ms: None,
+    };
+    let mut values = params.iter();
+    if mode != Mode::BenchWrite {
+        if let Some(baud) = values.next() {
+            options.baudrate = number(
+                baud,
+                "baudrate",
+                manager::MIN_BAUDRATE.into(),
+                manager::MAX_BAUDRATE.into(),
+            )? as u32;
+        }
+        if let Some(idle) = values.next() {
+            options.idle_ms = number(idle, "idle_ms", 0, manager::MAX_READ_TIMEOUT_MS)?;
+        }
+    }
+    if let Some(iters) = values.next() {
+        options.iters = number(iters, "iters", 1, 1_000_000)? as usize;
+    }
+    if mode == Mode::Bench
+        && let Some(timeout) = values.next()
+    {
+        options.read_timeout_ms = Some(number(
+            timeout,
+            "read_timeout_ms",
+            0,
+            manager::MAX_READ_TIMEOUT_MS,
+        )?);
+    }
+    ensure!(values.next().is_none(), "多余的命令行参数");
+    Ok(options)
+}
+
+fn server_bin() -> anyhow::Result<PathBuf> {
+    let path = match std::env::var_os("CARGO_BIN_EXE_ser2mcp") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            // Cargo 将示例置于 <profile>/examples/，与当前构建使用相同的目标和配置。
+            let exe = std::env::current_exe()?;
+            exe.parent()
+                .and_then(|p| p.parent())
+                .context("无法确定示例构建目录")?
+                .join(format!("ser2mcp{}", std::env::consts::EXE_SUFFIX))
+        }
+    };
+    ensure!(
+        path.is_file(),
+        "找不到服务程序 {}，请先用相同构建配置编译 ser2mcp",
+        path.display()
+    );
+    Ok(path.canonicalize()?)
+}
+
+type Client = rmcp::service::RunningService<rmcp::RoleClient, TestClient>;
+
+async fn connect() -> anyhow::Result<Client> {
+    let bin = server_bin()?;
+    println!("服务程序: {}", bin.display());
     let mut cmd = Command::new(bin);
     cmd.env("RUST_LOG", "error");
     let client = TestClient
@@ -58,14 +163,43 @@ async fn connect() -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleCli
                 .map_err(RmcpError::transport_creation::<TokioChildProcess>)?,
         )
         .await?;
+    let info = client.peer_info().context("缺少服务初始化结果")?;
+    let server = info
+        .server_info
+        .as_ref()
+        .context("initialize 缺少 serverInfo")?;
+    println!(
+        "服务: {} {}，MCP {}",
+        server.name, server.version, info.protocol_version
+    );
+    ensure!(
+        server.name == "ser2mcp" && server.version == env!("CARGO_PKG_VERSION"),
+        "需要与探针匹配的 ser2mcp {}，请重新构建服务",
+        env!("CARGO_PKG_VERSION")
+    );
     Ok(client)
 }
 
-async fn call(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
-    name: &str,
-    args: Value,
-) -> anyhow::Result<Value> {
+fn check_tools(mode: Mode, tools: &[Tool]) -> anyhow::Result<()> {
+    for &name in mode.tools() {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .with_context(|| format!("服务缺少工具 {name}"))?;
+        let title = tool
+            .output_schema
+            .as_ref()
+            .and_then(|schema| schema.get("title"))
+            .and_then(Value::as_str);
+        ensure!(
+            title == Some("Ser2McpResponseV1"),
+            "{name} 未声明 Ser2McpResponseV1，请重新构建服务，避免使用旧版二进制"
+        );
+    }
+    Ok(())
+}
+
+async fn call(client: &Client, name: &str, args: Value) -> anyhow::Result<Value> {
     let reply = client
         .call_tool(
             CallToolRequestParams::new(name.to_owned())
@@ -138,12 +272,12 @@ fn short_text(v: &Value, max: usize) -> String {
 }
 
 async fn exchange_once(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
+    client: &Client,
     port: &str,
     data: &str,
     idle_ms: u64,
     timeout_ms: u64,
-) -> Result<(f64, Value), String> {
+) -> anyhow::Result<(f64, Value)> {
     let t0 = Instant::now();
     let r = call(
         client,
@@ -154,12 +288,11 @@ async fn exchange_once(
             "mode": "text",
             "idle_ms": idle_ms,
             "timeout_ms": timeout_ms,
-            "limit_bytes": ser2mcp::manager::DEFAULT_BUFFER_SIZE,
+            "limit_bytes": manager::MAX_PAGE_BYTES,
             "read_mode": "text-escaped",
         }),
     )
-    .await
-    .map_err(|e| format!("call_tool 失败: {e:?}"))?;
+    .await?;
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
     Ok((elapsed, r))
 }
@@ -212,13 +345,13 @@ fn classify_sample(response: &Value, command: &str, marker: &str) -> Sample {
 }
 
 async fn measure_exchanges(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
+    client: &Client,
     port: &str,
     command: &str,
     idle_ms: u64,
     iters: usize,
     sequence: &mut usize,
-) -> Vec<f64> {
+) -> anyhow::Result<Vec<f64>> {
     let mut samples = Vec::new();
     let mut timeouts = 0;
     let mut echoes = 0;
@@ -226,25 +359,27 @@ async fn measure_exchanges(
     for i in 0..iters {
         *sequence += 1;
         let (data, marker) = tagged_command(command, *sequence);
-        match exchange_once(client, port, &data, idle_ms, 5000).await {
-            Ok((elapsed, response)) => {
-                let status = classify_sample(&response, &data, &marker);
-                match status {
-                    Sample::Success => samples.push(elapsed),
-                    Sample::Timeout => timeouts += 1,
-                    Sample::EchoOnly => echoes += 1,
-                    _ => {}
-                }
-                println!(
-                    "  [{i:>2}] {status:?} {elapsed:8.1}ms bytes={} reason={} overflow={} data={}",
-                    response["bytes"],
-                    response["reason"],
-                    response["overflow_delta"],
-                    short_text(&response, 80),
-                );
-            }
-            Err(e) => println!("  [{i:>2}] ERROR {e}"),
+        let (elapsed, response) =
+            exchange_once(client, port, &data, idle_ms, manager::DEFAULT_TIMEOUT_MS).await?;
+        let status = classify_sample(&response, &data, &marker);
+        match status {
+            Sample::Success => samples.push(elapsed),
+            Sample::Timeout => timeouts += 1,
+            Sample::EchoOnly => echoes += 1,
+            _ => {}
         }
+        println!(
+            "  [{i:>2}] {status:?} {elapsed:8.1}ms bytes={} reason={} overflow={} data={}",
+            response["bytes"],
+            response["reason"],
+            response["overflow_delta"],
+            short_text(&response, 80),
+        );
+        ensure!(
+            response["reason"] != "device_error" && response["read_error"].is_null(),
+            "设备异常，停止发送，read_error={}",
+            response["read_error"]
+        );
     }
     stats(
         &format!("uart_exchange {command} (idle={idle_ms}ms)"),
@@ -255,96 +390,130 @@ async fn measure_exchanges(
         samples.len(),
         iters - samples.len() - timeouts - echoes
     );
-    samples
+    Ok(samples)
 }
 
 #[tokio::main]
-async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    if args.first().map(|s| s.as_str()) == Some("bench") {
-        bench_mode(&args[1..]).await;
-        return;
-    }
-    if args.first().map(|s| s.as_str()) == Some("benchw") {
-        bench_write_mode(&args[1..]).await;
-        return;
-    }
-
-    let port = args.first().cloned().unwrap_or_else(|| "COM27".to_string());
-    let baudrate: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(115200);
-    let idle_ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300);
-    let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
-
-    println!("=== ser2mcp 延迟探针 ===");
-    println!("端口={port} 波特率={baudrate} idle_ms={idle_ms} iters={iters}");
-
-    let client = connect().await.expect("连接 ser2mcp 失败");
-
-    // 1. 协议/工具层开销
-    let t0 = Instant::now();
-    let tools = client
-        .list_tools(Default::default())
-        .await
-        .expect("list_tools 失败");
+async fn main() -> anyhow::Result<()> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("参数需要有效的 UTF-8 文本"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let options = parse_args(&args).context(
+        "用法：latency_probe PORT [baudrate] [idle_ms] [iters] | bench PORT [baudrate] [idle_ms] [iters] [read_timeout_ms] | benchw PORT [iters]"
+    )?;
     println!(
-        "list_tools: {:.1}ms, {} 个工具",
-        t0.elapsed().as_secs_f64() * 1000.0,
+        "模式={:?} 端口={} 波特率={} iters={}",
+        options.mode, options.port, options.baudrate, options.iters
+    );
+    if options.mode != Mode::BenchWrite {
+        println!(
+            "idle_ms={} read_timeout_ms={}",
+            options.idle_ms,
+            options
+                .read_timeout_ms
+                .unwrap_or(manager::DEFAULT_READ_TIMEOUT_MS)
+        );
+    }
+    let client = connect().await?;
+    let result = run(&client, &options).await;
+    let shutdown = client.cancel().await;
+    result?;
+    shutdown?;
+    println!("探针完成");
+    Ok(())
+}
+
+async fn run(client: &Client, options: &Options<'_>) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let tools = client.list_tools(Default::default()).await?;
+    let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+    check_tools(options.mode, &tools.tools)?;
+    println!(
+        "list_tools: {elapsed:.1}ms, {} 个工具，所需工具均声明 Ser2McpResponseV1",
         tools.tools.len()
     );
 
+    if options.mode == Mode::Probe {
+        let t0 = Instant::now();
+        let r = call(client, "uart_list_ports", json!({})).await?;
+        println!(
+            "uart_list_ports: {:.1}ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        println!("  ports: {}", r["ports"]);
+    }
+    let port = options.port;
+    let mut open = json!({
+        "port": port, "baudrate": options.baudrate, "buffer_size": manager::DEFAULT_BUFFER_SIZE,
+        "discard_on_open": true,
+    });
+    if let Some(timeout) = options.read_timeout_ms {
+        open["read_timeout_ms"] = json!(timeout);
+    }
     let t0 = Instant::now();
-    let r = call(&client, "uart_list_ports", json!({}))
-        .await
-        .expect("uart_list_ports 失败");
+    let info = call(client, "uart_open", open).await?;
     println!(
-        "uart_list_ports: {:.1}ms",
+        "uart_open: {:.1}ms, {info}",
         t0.elapsed().as_secs_f64() * 1000.0
     );
-    println!("  ports: {}", r["ports"]);
-
-    // 2. 打开串口
-    let t0 = Instant::now();
-    let r = call(
-        &client,
-        "uart_open",
-        json!({
-            "port": port,
-            "baudrate": baudrate,
-            "buffer_size": 1048576,
-            "discard_on_open": true,
-        }),
-    )
-    .await;
-    match r {
-        Ok(v) => println!(
-            "uart_open: {:.1}ms, {v}",
-            t0.elapsed().as_secs_f64() * 1000.0
-        ),
-        Err(e) => {
-            eprintln!("打开串口失败: {e}");
-            return;
+    let measured = async {
+        check_open(&info, port)?;
+        match options.mode {
+            Mode::Probe => probe(client, port, options.idle_ms, options.iters).await,
+            Mode::Bench => bench_mode(client, port, options.idle_ms, options.iters).await,
+            Mode::BenchWrite => bench_write_mode(client, port, options.iters).await,
         }
     }
+    .await;
+    // 就绪检查失败或中途测量失败时也要尝试释放本次打开的端口。
+    let t0 = Instant::now();
+    let closed = call(client, "uart_close", json!({"port": port})).await;
+    measured?;
+    let closed = closed?;
+    ensure!(closed["closed"] == true, "未确认端口已关闭");
+    println!(
+        "uart_close: {:.1}ms, {closed}",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
 
-    // 3. 状态查询（无串口等待，近似 MCP 协议净开销）
+fn check_open(info: &Value, port: &str) -> anyhow::Result<()> {
+    ensure!(
+        info["open"] == true && info["port"] == port,
+        "无法确认已打开目标端口"
+    );
+    ensure!(
+        info["input_discarded"] == true,
+        "驱动没有确认清空旧输入，停止测量"
+    );
+    ensure!(
+        info.get("read_error") == Some(&Value::Null) && info["draining"] == false,
+        "读线程不可用，停止测量"
+    );
+    Ok(())
+}
+
+async fn probe(client: &Client, port: &str, idle_ms: u64, iters: usize) -> anyhow::Result<()> {
+    // 状态查询（无串口等待，近似 MCP 协议净开销）
     let mut avail = Vec::new();
     for i in 0..iters {
         let t0 = Instant::now();
-        match call(&client, "uart_available", json!({"port": port})).await {
-            Ok(r) => {
-                avail.push(t0.elapsed().as_secs_f64() * 1000.0);
-                if avail.len() == 1 {
-                    println!("  uart_available: {}", r);
-                }
-            }
-            other => eprintln!("  [{i:>2}] uart_available 失败 {other:?}"),
+        let r = call(client, "uart_available", json!({"port": port})).await?;
+        avail.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if i == 0 {
+            println!("  uart_available: {r}");
         }
     }
     stats("uart_available (协议净开销)", &avail);
 
-    // 4–5. Linux shell 往返延迟，含短 idle 的对照组。
+    // Linux shell 往返延迟，含短 idle 的对照组。
     let mut sequence = 0;
+    let mut valid = 0;
     for (command, idle) in [
         ("echo", idle_ms),
         ("uname -a", idle_ms),
@@ -355,18 +524,21 @@ async fn main() {
         ("echo", 30),
         ("uname -a", 30),
     ] {
-        measure_exchanges(&client, &port, command, idle, iters, &mut sequence).await;
+        valid += measure_exchanges(client, port, command, idle, iters, &mut sequence)
+            .await?
+            .len();
     }
 
-    // 6. 只写（fire-and-forget）与无数据读取的延迟
+    ensure!(valid > 0, "没有有效往返样本");
+
+    // 只写与排空回复的延迟
     let t0 = Instant::now();
     let r = call(
-        &client,
+        client,
         "uart_write",
         json!({"port": port, "data": "echo fire_and_forget\r", "mode": "text"}),
     )
-    .await
-    .expect("uart_write 失败");
+    .await?;
     println!(
         "\nuart_write (只发不等): {:.1}ms, {r:?}",
         t0.elapsed().as_secs_f64() * 1000.0
@@ -374,63 +546,27 @@ async fn main() {
 
     let t0 = Instant::now();
     let r = call(
-        &client,
+        client,
         "uart_read",
         json!({"port": port, "idle_ms": 100, "timeout_ms": 1500, "read_mode": "text"}),
     )
-    .await
-    .expect("uart_read 失败");
+    .await?;
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+    ensure!(
+        r["read_error"].is_null() && r["reason"] != "device_error",
+        "最终读取时设备断开"
+    );
     println!(
         "uart_read (排空上一条命令): {elapsed:.1}ms, data={}",
         short_text(&r, 120)
     );
 
-    // 7. 关闭
-    let t0 = Instant::now();
-    let r = call(&client, "uart_close", json!({"port": port}))
-        .await
-        .expect("uart_close 失败");
-    println!(
-        "uart_close: {:.1}ms, {r:?}",
-        t0.elapsed().as_secs_f64() * 1000.0
-    );
-
-    client.cancel().await.expect("关闭客户端失败");
-    println!("\n=== 探针完成 ===");
+    Ok(())
 }
 
-async fn bench_mode(args: &[String]) {
-    let port = args.first().cloned().unwrap_or_else(|| "COM27".to_string());
-    let baudrate: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(115200);
-    let idle_ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300);
-    let iters: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(30);
-    let read_timeout_ms: Option<u64> = args.get(4).and_then(|s| s.parse().ok());
-
-    println!(
-        "=== bench: 端口={port} 波特率={baudrate} idle_ms={idle_ms} iters={iters} read_timeout_ms={} ===",
-        read_timeout_ms.map(|v| v.to_string()).unwrap_or_else(|| {
-            format!("默认({}ms)", ser2mcp::manager::DEFAULT_READ_TIMEOUT_MS)
-        })
-    );
-
-    let client = connect().await.expect("连接 ser2mcp 失败");
-    let mut open_args = json!({
-        "port": port,
-        "baudrate": baudrate,
-        "buffer_size": 1048576,
-        "discard_on_open": true,
-    });
-    if let Some(v) = read_timeout_ms {
-        open_args["read_timeout_ms"] = json!(v);
-    }
-    if let Err(e) = call(&client, "uart_open", open_args).await {
-        eprintln!("打开串口失败: {e}");
-        return;
-    }
-
+async fn bench_mode(client: &Client, port: &str, idle_ms: u64, iters: usize) -> anyhow::Result<()> {
     let mut sequence = 0;
-    let samples = measure_exchanges(&client, &port, "echo", idle_ms, iters, &mut sequence).await;
+    let samples = measure_exchanges(client, port, "echo", idle_ms, iters, &mut sequence).await?;
     let spikes = samples.iter().filter(|t| **t > 1000.0).count();
     println!(
         ">1s 尖峰: {spikes}/{} ({:.1}%)",
@@ -438,60 +574,158 @@ async fn bench_mode(args: &[String]) {
         spikes as f64 / samples.len().max(1) as f64 * 100.0
     );
 
-    let _ = call(&client, "uart_close", json!({"port": port}))
-        .await
-        .expect("uart_close 失败");
-    client.cancel().await.expect("关闭客户端失败");
+    ensure!(!samples.is_empty(), "没有有效往返样本");
+    Ok(())
 }
 
-async fn bench_write_mode(args: &[String]) {
-    let port = args.first().cloned().unwrap_or_else(|| "COM27".to_string());
-    let iters: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(30);
-
-    println!("=== benchw: 端口={port} iters={iters}（仅 uart_write，不含 idle 等待）===");
-    let client = connect().await.expect("连接 ser2mcp 失败");
-    if let Err(e) = call(
-        &client,
-        "uart_open",
-        json!({"port":port, "baudrate":115200, "buffer_size":1048576, "discard_on_open":true}),
-    )
-    .await
-    {
-        eprintln!("打开串口失败: {e}");
-        return;
-    }
-
+async fn bench_write_mode(client: &Client, port: &str, iters: usize) -> anyhow::Result<()> {
+    println!("仅 uart_write，不含 idle 等待");
     let mut samples = Vec::new();
     let command = "echo ok\r";
     for i in 0..iters {
         let t0 = Instant::now();
         let result = call(
-            &client,
+            client,
             "uart_write",
             json!({"port": port, "data": command, "mode": "text"}),
         )
-        .await;
+        .await?;
         let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-        match result {
-            Ok(r) if r["written"] == command.len() => {
-                samples.push(elapsed);
-                println!("  [{i:>2}] {elapsed:8.1}ms  written={}", command.len());
-            }
-            other => eprintln!("  [{i:>2}] 写入失败或字节数不符 {other:?}"),
-        }
+        ensure!(
+            result["written"] == command.len(),
+            "写入字节数不符 {result}"
+        );
+        samples.push(elapsed);
+        println!("  [{i:>2}] {elapsed:8.1}ms  written={}", command.len());
     }
-    println!("写入失败 {} 次", iters - samples.len());
     stats("uart_write 汇总（MCP+写入净开销）", &samples);
-
-    let _ = call(&client, "uart_close", json!({"port": port}))
-        .await
-        .expect("uart_close 失败");
-    client.cancel().await.expect("关闭客户端失败");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn all_modes_require_explicit_ports_and_reject_surplus_arguments() {
+        for prefix in [&[][..], &["bench"], &["benchw"]] {
+            for tail in [&[][..], &[""], &["  "], &["--help"], &["COM3", ""]] {
+                let input = [prefix, tail].concat();
+                assert!(parse_args(&args(&input)).is_err(), "{input:?}");
+            }
+        }
+        for input in [
+            &["COM3", "115200", "300", "2", "9"][..],
+            &["bench", "COM3", "115200", "300", "2", "9", "1"],
+            &["benchw", "COM3", "30", "1"],
+        ] {
+            assert!(parse_args(&args(input)).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_numbers_never_select_defaults() {
+        for input in [
+            &["COM3", "abc"][..],
+            &["COM3", "49"],
+            &["bench", "COM3", "4000001"],
+            &["COM3", "9600", "-1"],
+            &["bench", "COM3", "9600", "300001"],
+            &["COM3", "9600", "200", "0"],
+            &["bench", "COM3", "9600", "0", "1", "x"],
+            &["bench", "COM3", "9600", "0", "1", "300001"],
+            &["benchw", "COM3", "1.0"],
+            &["benchw", "COM3", "0"],
+            &["benchw", "COM3", "1000001"],
+            &["benchw", "COM3", "18446744073709551616"],
+        ] {
+            assert!(parse_args(&args(input)).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn defaults_apply_only_to_omitted_options_and_zero_timeouts_are_explicit() {
+        let input = args(&["/dev/ttyUSB0"]);
+        let probe = parse_args(&input).unwrap();
+        assert_eq!(probe.port, "/dev/ttyUSB0");
+        assert_eq!(
+            (probe.mode, probe.baudrate, probe.idle_ms, probe.iters),
+            (Mode::Probe, 115200, 300, 5)
+        );
+        let input = args(&["bench", "COM3", "4000000", "300000", "1", "0"]);
+        let bench = parse_args(&input).unwrap();
+        assert_eq!(
+            (
+                bench.mode,
+                bench.baudrate,
+                bench.idle_ms,
+                bench.iters,
+                bench.read_timeout_ms
+            ),
+            (Mode::Bench, 4000000, 300000, 1, Some(0))
+        );
+        assert_eq!(
+            parse_args(&args(&["bench", "COM3"]))
+                .unwrap()
+                .read_timeout_ms,
+            None
+        );
+        assert_eq!(parse_args(&args(&["benchw", "COM3"])).unwrap().iters, 30);
+        let input = args(&["benchw", "COM3", "37"]);
+        let write = parse_args(&input).unwrap();
+        assert_eq!(
+            (write.mode, write.iters, write.baudrate),
+            (Mode::BenchWrite, 37, 115200)
+        );
+    }
+
+    #[test]
+    fn every_used_tool_must_declare_the_current_contract_before_open() {
+        for mode in [Mode::Probe, Mode::Bench, Mode::BenchWrite] {
+            let mut tools: Vec<Tool> = mode
+                .tools()
+                .iter()
+                .map(|name| {
+                    serde_json::from_value(json!({
+                        "name": name, "inputSchema": {"type":"object"},
+                        "outputSchema": {"type":"object", "title":"Ser2McpResponseV1"}
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            check_tools(mode, &tools).unwrap();
+            let mut close = tools.pop().unwrap();
+            assert!(check_tools(mode, &tools).is_err());
+            let mut legacy = close.output_schema.take().unwrap();
+            tools.push(close);
+            assert!(check_tools(mode, &tools).is_err());
+            std::sync::Arc::make_mut(&mut legacy).insert("title".into(), json!("legacy"));
+            tools.last_mut().unwrap().output_schema = Some(legacy);
+            assert!(check_tools(mode, &tools).is_err());
+        }
+    }
+
+    #[test]
+    fn stale_or_disconnected_session_is_rejected_before_probing() {
+        let ready = json!({"open":true,"port":"mock","input_discarded":true,"read_error":null,"draining":false});
+        check_open(&ready, "mock").unwrap();
+        for (key, value) in [
+            ("open", json!(false)),
+            ("port", json!("other")),
+            ("input_discarded", json!(false)),
+            ("input_discarded", Value::Null),
+            ("draining", json!(true)),
+            ("read_error", json!("disconnected")),
+        ] {
+            let mut info = ready.clone();
+            info[key] = value;
+            assert!(check_open(&info, "mock").is_err());
+        }
+    }
 
     #[test]
     fn truncation_respects_utf8_boundaries() {
