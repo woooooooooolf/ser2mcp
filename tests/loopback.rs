@@ -1,6 +1,6 @@
-//! 真实硬件回环测试（TX-RX 短接）：验证 `uart_send_file` 在 MCP 工具层的端到端行为。
+//! Linux PTY 软件回环和可选 TX-RX 硬件回环共用同一套 MCP 交互流程。
 //!
-//! 需要硬件：一个 TX-RX 物理回环的串口（如 COM28）。
+//! Linux 常规测试自动创建 PTY。另有一项硬件验证需要 TX-RX 短接的串口（如 COM28）。
 //!
 //! ```bash
 //! SER2MCP_LOOPBACK_PORT=COM28 cargo test --test loopback -- --ignored --nocapture
@@ -14,7 +14,7 @@
 //! - `uart_clear` 与 exchange 并发时，空结果只能以 timeout 返回
 //! - text 模式发送 64KiB 确定性伪随机文件 → 读回逐字节比对
 //! - base64 模式发送 → 读回解码比对（每行 ≤ 76 字符）
-//! - 1KiB 小缓冲发送 64KiB → `uart_send_file` 直接报告上行覆盖增量
+//! - 1KiB 小缓冲发送 64KiB → 复核发送结束时的覆盖快照和最终覆盖总量
 //! - `uart_send_cancel` 并发中止传输（reason=cancelled + 部分进度）
 //! - `max_duration_ms` 在显式时限到达后自动停止（reason=duration_limit）
 //! - `uart_close` 并发中断传输并关闭端口
@@ -45,20 +45,22 @@ fn random_file(size: usize) -> Vec<u8> {
 
 /// 拉取回环缓冲中的全部数据（发送内容应原样返回）。
 async fn read_all_hex(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) -> String {
-    let r = call(
-        client,
-        "uart_read",
-        json!({"port": port, "read_mode": "hex", "max_bytes": 1_000_000, "idle_ms": 500, "timeout_ms": 15_000}),
-    )
-    .await
-    .expect("uart_read 调用失败");
-    assert!(!r.is_error.unwrap_or(false), "uart_read 报错: {r:?}");
-    r.structured_content
-        .as_ref()
-        .and_then(|v| v.get("data"))
-        .and_then(|d| d.as_str())
-        .expect("应返回 hex data")
-        .to_string()
+    let mut args = json!({"port":port, "read_mode":"hex","max_bytes":1_000_000,"idle_ms":500, "timeout_ms":15_000});
+    let mut pages = Vec::new();
+    loop {
+        let r = call(client, "uart_read", args).await.unwrap();
+        assert!(!r.is_error.unwrap_or(false), "uart_read 报错: {r:?}");
+        let v = r.structured_content.expect("应有结构化返回");
+        assert!(v["read_error"].is_null());
+        pages.push(v["data"].as_str().unwrap().to_owned());
+        let snapshot = &v["snapshot"];
+        if snapshot["remaining_bytes"].as_u64().unwrap_or_default() == 0 {
+            break;
+        }
+        assert!(v["bytes"].as_u64().unwrap() > 0);
+        args = json!({"port":port, "snapshot_id":snapshot["id"],"offset":snapshot["next_offset"]});
+    }
+    pages.join(" ")
 }
 
 async fn open_port(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
@@ -111,7 +113,54 @@ async fn wait_for_send_active(client: &rmcp::Peer<rmcp::RoleClient>, port: &str)
 #[tokio::test]
 #[ignore = "需要真实回环硬件（TX-RX 短接）"]
 async fn loopback_send_file_all() {
-    let port = loopback_port();
+    exercise_loopback(loopback_port()).await;
+}
+
+// 只使用本次创建的伪终端。保持 master 跨多次 slave 关闭、重开，模拟回环线。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_pty_loopback() {
+    use serialport::{SerialPort, TTYPort};
+    use std::io::{ErrorKind, Read, Write};
+    use tokio_util::sync::CancellationToken;
+
+    let (mut master, slave) = TTYPort::pair().unwrap();
+    let port = slave.name().unwrap();
+    drop(slave);
+    master.set_timeout(Duration::from_millis(200)).unwrap();
+    let stop = CancellationToken::new();
+    let stop_on_drop = stop.clone().drop_guard();
+    let echo = tokio::task::spawn_blocking(move || {
+        let mut buf = [0; 4096];
+        while !stop.is_cancelled() {
+            match master.read(&mut buf) {
+                Ok(0) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(n) => master.write_all(&buf[..n]).expect("PTY 回写失败"),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::BrokenPipe || e.raw_os_error() == Some(libc::EIO) =>
+                {
+                    // 从端尚未打开，或正在重开。
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("PTY 回环读取失败 {e}"),
+            }
+        }
+    });
+    let result = tokio::time::timeout(Duration::from_secs(90), exercise_loopback(port)).await;
+    drop(stop_on_drop);
+    echo.await.unwrap();
+    result.expect("PTY 回环流程超时");
+}
+
+async fn exercise_loopback(port: String) {
     let client = connect().await.expect("连接 ser2mcp 失败");
     let data = random_file(64 * 1024);
     let tmp = TempFile::new("all", &data);
@@ -384,7 +433,7 @@ async fn send_raw(client: &rmcp::Peer<rmcp::RoleClient>, port: &str, tmp: &TempF
     let r = call(
         client,
         "uart_send_file",
-        json!({"port": port, "path": tmp.path, "mode": "text", "chunk_size": 1024}),
+        json!({"port": port, "path": tmp.path, "expected_raw_bytes": data.len(), "mode": "text", "chunk_size": 1024}),
     )
     .await
     .expect("send_file 调用失败");
@@ -418,7 +467,7 @@ async fn send_base64(
     let r = call(
         client,
         "uart_send_file",
-        json!({"port": port, "path": tmp.path, "mode": "base64", "chunk_size": 57}),
+        json!({"port": port, "path": tmp.path, "expected_raw_bytes": data.len(), "mode": "base64", "chunk_size": 57}),
     )
     .await
     .expect("send_file 调用失败");
@@ -457,11 +506,8 @@ async fn overflow_accounting(
     .await
     .expect("小缓冲 send_file 调用失败");
     let v = r.structured_content.expect("应有结构化返回");
-    let send_overflow = v["overflow_delta"].as_u64().unwrap();
-    assert!(
-        send_overflow > 0,
-        "1KiB 缓冲回环 64KiB 应在 send_file 返回中报告覆盖: {v:?}"
-    );
+    // 新会话尚无既往溢出。发送返回可能早于回环读线程，不能要求此时已经观察到覆盖。
+    assert_eq!(v["overflow_delta"], v["overflow_total"]);
     // 等待最后一批回环数据抵达。精确核对覆盖量，不能只检查是否单调。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
@@ -475,6 +521,7 @@ async fn overflow_accounting(
         if total >= data.len() as u64 {
             assert_eq!(total, data.len() as u64);
             assert_eq!(current["buffered_bytes"], json!(1024));
+            assert_eq!(current["overflow_total"], json!(data.len() - 1024));
             break;
         }
         assert!(
@@ -720,7 +767,11 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
         // 逐行读取，跳过空行，直到解析出合法 JSON（newline-delimited）。
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
+            assert_ne!(
+                reader.read_line(&mut line).await.unwrap(),
+                0,
+                "MCP 子进程提前关闭 stdout"
+            );
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -774,7 +825,10 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
     .await;
     next_id += 1;
     let resp = read_frame_timeout(&mut reader, "uart_open").await;
-    assert!(resp.get("error").is_none(), "uart_open 失败: {resp:?}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["open"], true,
+        "uart_open 失败: {resp:?}"
+    );
 
     // 发起长发送（gap 拉长，保证取消前仍在发送）
     let send_id = next_id;
@@ -791,7 +845,36 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
     .await;
     next_id += 1;
 
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // 使用实际进度同步，避免调度拥挤时将还未进入发送循环的请求取消。
+    async fn wait_transfer(
+        stdin: &mut ChildStdin,
+        reader: &mut BufReader<ChildStdout>,
+        port: &str,
+        next_id: &mut i64,
+        active: bool,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let id = *next_id;
+                *next_id += 1;
+                let message = json!({
+                    "jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":"uart_available","arguments":{"port":port}}
+                });
+                send_frame(stdin, &message).await;
+                let resp = read_frame(reader).await;
+                assert_eq!(resp["id"], id, "意外响应 {resp:?}");
+                let send = &resp["result"]["structuredContent"]["send"];
+                if send["active"] == active && send["sent_bytes"].as_u64().is_some_and(|n| n > 0) {
+                    break send.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("等待发送状态变化超时")
+    }
+    let before = wait_transfer(&mut stdin, &mut reader, port, &mut next_id, true).await;
 
     // 发送取消通知（中止 send_id 请求）
     send_frame(
@@ -803,31 +886,11 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
     )
     .await;
 
-    // 查询状态：发送应已中止（active=false, last_reason=cancelled）
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    send_frame(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0", "id": next_id, "method": "tools/call",
-            "params": {"name": "uart_available", "arguments": {"port": port}}
-        }),
-    )
-    .await;
-    next_id += 1;
-    let resp = read_frame_timeout(&mut reader, "uart_available").await;
-    let content = resp["result"]["structuredContent"].clone();
-    assert_eq!(
-        content["send"]["active"],
-        json!(false),
-        "取消通知后发送应中止: {resp:?}"
-    );
-    assert_eq!(
-        content["send"]["last_reason"],
-        json!("cancelled"),
-        "应记录 cancelled: {resp:?}"
-    );
+    let after = wait_transfer(&mut stdin, &mut reader, port, &mut next_id, false).await;
+    assert_eq!(after["last_reason"], "cancelled");
+    assert!(after["sent_bytes"].as_u64().unwrap() >= before["sent_bytes"].as_u64().unwrap());
 
-    // 关闭端口（可能先收到 send_id 的响应，循环读取直到 close 的响应）
+    // 取消通知已被处理，rmcp 不再交付该发送请求的结果。
     send_frame(
         &mut stdin,
         &json!({
@@ -836,16 +899,9 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
         }),
     )
     .await;
-    next_id += 1;
-    for _ in 0..4 {
-        let resp = read_frame_timeout(&mut reader, "close").await;
-        if resp["id"] == json!(next_id - 1) {
-            assert!(resp.get("error").is_none(), "uart_close 失败: {resp:?}");
-            break;
-        }
-        assert_eq!(resp["id"], json!(send_id), "意外响应: {resp:?}");
-    }
-
+    let response = read_frame_timeout(&mut reader, "close").await;
+    assert_eq!(response["id"], next_id);
+    assert_eq!(response["result"]["structuredContent"]["closed"], true);
     stdin.shutdown().await.unwrap();
     let _ = child.kill().await;
     let _ = child.wait().await;

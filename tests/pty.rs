@@ -4,7 +4,9 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use ser2mcp::manager::{ExpectOptions, MatchScope, PortConfig, SerialManager};
+use ser2mcp::manager::{
+    ExpectOptions, ExpectReason, MatchScope, PageSize, PortConfig, ReadReason, SerialManager,
+};
 use serialport::{SerialPort, TTYPort};
 
 fn pair() -> (TTYPort, String) {
@@ -81,4 +83,104 @@ async fn pty_hangup_is_reported_and_close_still_completes() {
     .expect("挂断后应记录读线程错误");
     manager.close(&name).await.unwrap();
     assert!(!manager.available(&name).open);
+}
+
+// 先轮询到挂起，再关闭对端。若只发布错误而没有唤醒，长等待会超过外层时限。
+async fn start_pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+    tokio::select! {
+        biased;
+        _ = future => panic!("等待必须先挂起"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn pty_reader_hangup_wakes_expect_and_keeps_tail() {
+    let (mut peer, name) = pair();
+    let m = SerialManager::new();
+    open(&m, &name);
+    let mut pending = Box::pin(m.request(&name, Default::default()).unwrap().expect_send(
+        b"READY",
+        b"NO",
+        ExpectOptions {
+            timeout_ms: 60_000,
+            consume: true,
+            match_scope: MatchScope::New,
+            ignore_ansi: false,
+        },
+    ));
+    start_pending(pending.as_mut()).await;
+    peer.write_all(b"tail").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while m.available(&name).buffered_bytes < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("先确认读线程已接收尾部");
+    drop(peer);
+    let result = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.reason, ExpectReason::DeviceError);
+    assert!(!result.matched);
+    assert_eq!(result.written, 0);
+    assert!(result.read_error.is_some());
+    let read = m
+        .request(&name, Default::default())
+        .unwrap()
+        .read(1000, 4096, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(read.reason, ReadReason::DeviceError);
+    assert_eq!(read.page.data, b"tail");
+    m.close(&name).await.unwrap();
+}
+
+#[tokio::test]
+async fn pty_hangup_wakes_read_and_replay_survives_until_close() {
+    let (mut peer, name) = pair();
+    let m = SerialManager::new();
+    open(&m, &name);
+    let mut pending = Box::pin(
+        m.request(&name, Default::default())
+            .unwrap()
+            .page_size(PageSize::try_from(2).unwrap())
+            .read(60_000, 4096, 60_000),
+    );
+    start_pending(pending.as_mut()).await;
+    peer.write_all(b"DATA").unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while m.available(&name).buffered_bytes < 4 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(peer);
+    let first = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.reason, ReadReason::DeviceError);
+    assert_eq!(first.page.data, b"DA");
+    let id = first.page.snapshot.unwrap().id;
+    let next = m
+        .request(&name, Default::default())
+        .unwrap()
+        .read(0, 1, 0)
+        .await
+        .unwrap();
+    assert_eq!(next.page.data, b"TA");
+    let replay = m
+        .request(&name, Default::default())
+        .unwrap()
+        .read_snapshot(&id, 0)
+        .await
+        .unwrap();
+    assert_eq!(replay.page.data, b"DATA");
+    assert_eq!(replay.reason, ReadReason::DeviceError);
+    m.close(&name).await.unwrap();
+    assert!(m.available(&name).snapshot.is_none());
 }

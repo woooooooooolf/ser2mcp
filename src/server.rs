@@ -1218,6 +1218,8 @@ impl Default for Ser2Mcp {
 }
 
 #[cfg(test)]
+mod delivery_tests;
+#[cfg(test)]
 mod reliability;
 
 #[cfg(test)]
