@@ -155,3 +155,65 @@ async fn cancelling_a_file_leaves_b_active_with_its_own_progress() {
     client.cancel().await.unwrap();
     service.await.unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_reads_keep_overflow_cursors_and_disconnects_on_their_own_port() {
+    let server = Ser2Mcp::new();
+    let (_, rx_a) = attach_named(&server.manager, "A", Behavior::Normal, 8);
+    let (_, rx_b) = attach_named(&server.manager, "B", Behavior::Normal, 8);
+    let (client, service) = connect(server.clone()).await;
+    rx_a.push(b"xxA1234567");
+    rx_b.push(b"B1234567");
+    let read = |port: &str| {
+        success(
+            &client,
+            "uart_read",
+            json!({
+                "port":port, "read_mode":"text", "limit_bytes":2, "timeout_ms":0
+            }),
+        )
+    };
+    let (a, b) = tokio::join!(read("A"), read("B"));
+    assert_eq!(a["data"], "A1");
+    assert_eq!(b["data"], "B1");
+    assert_eq!(a["overflow_delta"], 2);
+    assert_eq!(b["overflow_delta"], 0);
+    let id_a = &a["snapshot"]["id"];
+    let id_b = &b["snapshot"]["id"];
+    assert_ne!(id_a, id_b);
+    for (port, own, other) in [("A", id_a, id_b), ("B", id_b, id_a)] {
+        let wrong = call(
+            &client,
+            "uart_read",
+            json!({
+                "port":port, "snapshot_id":other, "offset":2
+            }),
+        )
+        .await;
+        assert_eq!(wrong.is_error, Some(true));
+        let error = &wrong.structured_content.unwrap()["error"];
+        assert_eq!(error["code"], "invalid_snapshot");
+        assert_eq!(&error["snapshot"]["id"], own);
+        assert_eq!(error["snapshot"]["next_offset"], 2);
+    }
+    rx_a.push(b"tail");
+    rx_b.push(b"ok");
+    crate::manager::mock::disconnect(&server.manager, "A");
+    let (a, b) = tokio::join!(read("A"), read("B"));
+    assert_eq!(a["reason"], "device_error");
+    assert_eq!(b["reason"], "page");
+    assert_eq!(a["data"], "23");
+    assert_eq!(b["data"], "23");
+    assert_eq!(a["overflow_delta"], 0);
+    assert_eq!(b["overflow_total"], 0);
+    let cleared = success(&client, "uart_clear", json!({"port":"A"})).await;
+    assert_eq!(cleared["cleared"], 8);
+    let status = success(&client, "uart_available", json!({"port":"B"})).await;
+    assert_eq!(&status["snapshot"]["id"], id_b);
+    assert_eq!(status["snapshot"]["next_offset"], 4);
+    assert_eq!(status["buffered_bytes"], 6);
+    assert!(status["read_error"].is_null());
+    assert_eq!(rx_b.take_all().0, b"ok");
+    client.cancel().await.unwrap();
+    service.await.unwrap();
+}
