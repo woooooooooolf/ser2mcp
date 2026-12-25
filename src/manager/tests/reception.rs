@@ -231,17 +231,17 @@ async fn failed_reply_keeps_full_prefix_available_even_when_first_page_is_short(
 }
 
 #[tokio::test]
-async fn disconnect_wakes_empty_read_and_releases_the_queue_for_a_healthy_port() {
+async fn healthy_port_writes_before_disconnect_wakes_empty_read() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
     let (tx, _) = attach_named(&m, "other", Behavior::Normal, 32);
     let mut a = Box::pin(request(&m).read(1000, 64, 300_000));
     poll_pending(a.as_mut()).await;
-    let mut b = Box::pin(m.request("other", Default::default()).unwrap().write(b"OK"));
-    poll_pending(b.as_mut()).await;
+    let b = m.request("other", Default::default()).unwrap().write(b"OK");
+    let write = prompt(b).await;
+    poll_pending(a.as_mut()).await;
     disconnect(&m, "mock");
-    let (done, write) = prompt(async { tokio::join!(a, b) }).await;
-    let read = done.unwrap();
+    let read = prompt(a).await.unwrap();
     assert_eq!(read.reason, ReadReason::DeviceError);
     assert_eq!(read.read_error.as_deref(), Some("mock disconnected"));
     assert!(read.page.data.is_empty());
@@ -292,7 +292,7 @@ async fn disconnect_during_command_wait_preserves_written_and_held_tail() {
 async fn disconnect_stops_queued_io_and_prevents_new_writes() {
     let m = SerialManager::new();
     let (sent, _) = attach(&m, Behavior::Normal);
-    let guard = m.io_lock.lock().await;
+    let guard = hold_queue(&m, "mock").await;
     let mut op = Box::pin(request(&m).write(b"NO"));
     poll_pending(op.as_mut()).await;
     disconnect(&m, "mock");
@@ -348,7 +348,7 @@ async fn cancellation_and_clear_observe_delivery_commit_order() {
     rx.push(b"12345");
     let mut first = page(&m, 1).read(0, 1, 0).await.unwrap().page;
     rx.push(b"6");
-    let delivery = m.ports.lock().unwrap()["mock"].delivery.clone();
+    let delivery = m.ports.lock().unwrap()["mock"].state.delivery.clone();
 
     assert_eq!(m.available("mock").buffered_bytes, 5);
     let cancel = CancellationToken::new();

@@ -242,3 +242,40 @@ async fn cancellation_during_file_preparation_does_not_wait_for_disk() {
     assert!(sent.lock().unwrap().is_empty());
     assert!(server.manager.available("mock").send.last_reason.is_none());
 }
+
+#[tokio::test]
+async fn slow_file_open_keeps_its_turn_without_publishing_a_transfer() {
+    let server = Ser2Mcp::new();
+    let (sent, _) = attach(&server.manager, Behavior::Normal);
+    let (other, _) = manager::mock::attach_named(&server.manager, "other", Behavior::Normal, 32);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let sender = server.clone();
+    let send = tokio::spawn(async move {
+        sender
+            .send_from_file(file_args(), CancellationToken::new(), move |path| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                open_send_file(path)
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        ready.await.unwrap();
+        assert!(!server.manager.cancel_send("mock").unwrap().active);
+        let mut queued = Box::pin(server.manager.request("mock", Default::default()).unwrap().write(b"END"));
+        tokio::select! {
+            biased;
+            _ = &mut queued => panic!("普通写入绕过了正在准备的文件"),
+            result = server.manager.request("other", Default::default()).unwrap().write(b"B") => assert_eq!(result.unwrap(), 1),
+        }
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(*other.lock().unwrap(), b"B");
+        release.send(()).unwrap();
+        send.await.unwrap().unwrap();
+        queued.await.unwrap();
+    }).await.expect("打开慢文件时其它串口应继续工作");
+    let mut expected = include_bytes!("../../Cargo.toml").to_vec();
+    expected.extend_from_slice(b"END");
+    assert!(*sent.lock().unwrap() == expected);
+}

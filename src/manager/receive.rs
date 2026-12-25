@@ -16,8 +16,8 @@ struct ReceiveContext {
 impl ReceiveContext {
     fn capture(active: &ActivePort) -> Self {
         Self {
-            buffer: active.buffer.clone(),
-            delivery: active.delivery.clone(),
+            buffer: active.state.buffer.clone(),
+            delivery: active.state.delivery.clone(),
             port: active.port.clone(),
         }
     }

@@ -1,11 +1,11 @@
-//! 每次 I/O 在准备前绑定连接身份。只有获得 I/O 锁并再次验证身份后，才可使用驱动。
+//! 每次 I/O 在准备前绑定连接身份。只有轮到本请求并复核身份后，才可使用驱动。
 use super::*;
 
 /// 一次端口请求。准备文件或排队时只持有身份与中止信号，不延长驱动句柄寿命。
 pub struct PortRequest<'a> {
     pub(super) manager: &'a SerialManager,
     pub(super) name: &'a str,
-    identity: Arc<AtomicUsize>,
+    session: Arc<SessionQueue>,
     interrupt: CancellationToken,
     pub(super) status: ReaderStatus,
     pub(super) page_size: PageSize,
@@ -25,9 +25,9 @@ impl SerialManager {
         let request = PortRequest {
             manager: self,
             name,
-            identity: active.closing.clone(),
+            session: active.session.clone(),
             interrupt: active.interrupt.clone(),
-            status: active.read_error.clone(),
+            status: active.state.read_error.clone(),
             page_size: PageSize::default(),
             cancel,
         };
@@ -64,8 +64,13 @@ impl PortRequest<'_> {
         self.stopped() || self.status.is_failed()
     }
 
+    fn close_requested(&self) -> bool {
+        // 计数先于锁外唤醒生效。撤销关闭后，旧令牌仍保证此前的请求不会复活。
+        self.session.closing.load(Ordering::SeqCst) != 0 || self.interrupt.is_cancelled()
+    }
+
     pub(super) fn stopped(&self) -> bool {
-        self.cancel.is_cancelled() || self.interrupt.is_cancelled()
+        self.cancel.is_cancelled() || self.close_requested()
     }
 
     fn interrupted(&self) -> IoError {
@@ -84,7 +89,7 @@ impl PortRequest<'_> {
                 ErrorStage::Prepare,
                 "请求已取消",
             ))
-        } else if self.interrupt.is_cancelled() {
+        } else if self.close_requested() {
             Err(self.interrupted())
         } else {
             Ok(())
@@ -118,10 +123,13 @@ impl PortRequest<'_> {
     }
 
     // select 只克隆句柄或发布传输状态，绝不在端口表锁内调用驱动。
-    fn with_active<T>(&self, select: impl FnOnce(&ActivePort) -> T) -> Result<T, IoError> {
+    pub(super) fn with_active<T>(
+        &self,
+        select: impl FnOnce(&ActivePort) -> T,
+    ) -> Result<T, IoError> {
         let ports = self.manager.ports.lock().unwrap();
         let active = ports.get(self.name).ok_or_else(|| not_open(self.name))?;
-        if !Arc::ptr_eq(&self.identity, &active.closing) {
+        if !Arc::ptr_eq(&self.session, &active.session) {
             return Err(session_changed(self.name));
         }
         active.ensure_io_allowed()?;
@@ -132,15 +140,18 @@ impl PortRequest<'_> {
     pub(super) async fn acquire<T>(
         &self,
         select: impl FnOnce(&ActivePort) -> T,
-    ) -> Result<(tokio::sync::MutexGuard<'_, ()>, T), IoError> {
-        let guard = self.wait_connected(self.manager.io_lock.lock()).await?;
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, T), IoError> {
+        // Tokio 按 lock_owned 的入队顺序授予许可。等待期间不持表锁或设备句柄。
+        let guard = self
+            .wait_connected(self.session.io.clone().lock_owned())
+            .await?;
         Ok((guard, self.with_active(select)?))
     }
 
     /// 并发清空实时未读数据与快照。临近提交时复核取消，返回丢弃的逻辑未读字节数。
     pub fn clear(self) -> Result<usize, IoError> {
-        let (delivery, ring) =
-            self.with_active(|active| (active.delivery.clone(), active.buffer.clone()))?;
+        let (delivery, ring) = self
+            .with_active(|active| (active.state.delivery.clone(), active.state.buffer.clone()))?;
         delivery
             .lock()
             .unwrap()

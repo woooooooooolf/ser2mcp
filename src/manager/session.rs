@@ -75,10 +75,10 @@ impl PortConfigPatch {
 }
 
 /// 每个等待关闭的请求单独持有一份，超时、取消或 Future 被丢弃时只移除自己的标志。
-struct CloseClaim(Arc<AtomicUsize>);
+struct CloseClaim(Arc<SessionQueue>);
 impl Drop for CloseClaim {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.closing.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -164,25 +164,29 @@ impl SerialManager {
                     format!("启动读线程失败: {e}"),
                 )
             })?;
+        let state = PortState {
+            config: Arc::new(Mutex::new(config)),
+            port_name: port_name.to_owned(),
+            buffer,
+            discard,
+            read_error,
+            delivery: Default::default(),
+            send: Arc::new(SendState::new()),
+        };
+        let opened = state.snapshot();
         let mut ports = self.ports.lock().unwrap();
         let std::collections::hash_map::Entry::Vacant(entry) = ports.entry(port_name.to_owned())
         else {
             return Err(already_open(port_name));
         };
-        let active = entry.insert(ActivePort {
+        entry.insert(ActivePort {
             port,
-            config,
-            port_name: port_name.to_owned(),
-            buffer,
             _reader: Some(reader),
-            discard,
-            read_error,
-            delivery: Default::default(),
-            send: Arc::new(SendState::new()),
-            closing: Arc::new(AtomicUsize::new(0)),
+            state,
+            session: Default::default(),
             interrupt: CancellationToken::new(),
         });
-        Ok(active.snapshot())
+        Ok(opened)
     }
 }
 
@@ -214,38 +218,40 @@ impl PortRequest<'_> {
         self,
         patch: PortConfigPatch,
     ) -> Result<AvailableInfo, IoError> {
-        let (_guard, (port, mut config)) = self
-            .acquire(|active| (active.port.clone(), active.config.clone()))
+        let (_guard, (port, state)) = self
+            .acquire(|active| (active.port.clone(), active.state.clone()))
             .await?;
         self.ensure_writable()
             .map_err(|e| e.at(ErrorStage::Configure))?;
+        let mut config = state.config.lock().unwrap().clone();
         let result = patch.apply(port.lock().unwrap().as_mut(), &mut config);
-        // 驱动逐个设置字段，后续失败时仍发布已生效值。io_lock 保证期间连接不会被移除。
-        let mut ports = self.manager.ports.lock().unwrap();
-        let active = ports
-            .get_mut(self.name)
-            .filter(|active| Arc::ptr_eq(&port, &active.port))
-            .ok_or_else(|| session_changed(self.name).at(ErrorStage::Configure))?;
-        active.config = config;
+        // 驱动逐个设置字段，后续失败时仍发布已生效值。本连接在许可释放前不会被关闭。
+        *state.config.lock().unwrap() = config;
         result?;
-        Ok(active.snapshot())
+        Ok(state.snapshot())
     }
 }
 
 impl SerialManager {
     /// 关闭目标连接。如有进行中的文件发送，先请求取消并等待其退出（至多 30 秒）。
     pub async fn close(&self, port_name: &str) -> Result<(), IoError> {
-        let (claim, send) = {
+        let (claim, send, interrupt) = {
             let mut ports = self.ports.lock().unwrap();
             let active = ports
                 .get_mut(port_name)
                 .ok_or_else(|| not_open(port_name).at(ErrorStage::Close))?;
-            if active.closing.fetch_add(1, Ordering::SeqCst) == 0 {
-                // 即使 close 自身被取消，已经中止的旧请求也不能重新生效。
-                std::mem::take(&mut active.interrupt).cancel();
-            }
-            (CloseClaim(active.closing.clone()), active.send.clone())
+            let first = active.session.closing.fetch_add(1, Ordering::SeqCst) == 0;
+            let interrupt = first.then(|| std::mem::take(&mut active.interrupt));
+            (
+                CloseClaim(active.session.clone()),
+                active.state.send.clone(),
+                interrupt,
+            )
         };
+        // 可能同时唤醒多个等待者，不在端口表临界区内执行。撤销 close 也不会复活旧请求。
+        if let Some(interrupt) = interrupt {
+            interrupt.cancel();
+        }
         if send.is_active() {
             send.cancel();
             tokio::time::timeout(Duration::from_secs(30), send.wait_done())
@@ -258,12 +264,12 @@ impl SerialManager {
                     )
                 })?;
         }
-        let _guard = self.io_lock.lock().await;
+        let _guard = claim.0.io.lock().await;
         let mut ports = self.ports.lock().unwrap();
         let active = ports
             .get(port_name)
             .ok_or_else(|| not_open(port_name).at(ErrorStage::Close))?;
-        if !Arc::ptr_eq(&active.closing, &claim.0) {
+        if !Arc::ptr_eq(&active.session, &claim.0) {
             return Err(session_changed(port_name).at(ErrorStage::Close));
         }
         let closed = ports.remove(port_name);

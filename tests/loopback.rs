@@ -429,7 +429,7 @@ async fn concurrent_clear(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
             )
             .await
         });
-        // clear 不持有全局 I/O 锁，反复清理可覆盖“状态判定 → 实际消费”的竞态窗口。
+        // clear 不进入当前连接的 I/O 队列，反复清理可覆盖“状态判定 → 实际消费”的竞态窗口。
         for _ in 0..20 {
             let _ = call(client, "uart_clear", json!({"port": port}))
                 .await

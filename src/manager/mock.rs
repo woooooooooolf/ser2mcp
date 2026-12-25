@@ -250,22 +250,25 @@ fn attach_inner(
         buf: buf.clone(),
         sent: sent.clone(),
     };
+    let state = PortState {
+        discard: session::discard_input(&fp, true),
+        config: Arc::new(Mutex::new(PortConfig {
+            buffer_size: capacity,
+            ..PortConfig::default()
+        })),
+        port_name: name.into(),
+        buffer: buf.clone(),
+        read_error: status,
+        delivery: Default::default(),
+        send: Arc::new(SendState::new()),
+    };
     m.ports.lock().unwrap().insert(
         name.into(),
         ActivePort {
-            discard: session::discard_input(&fp, true),
             port: Arc::new(Mutex::new(Box::new(fp))),
-            config: PortConfig {
-                buffer_size: capacity,
-                ..PortConfig::default()
-            },
-            port_name: name.into(),
-            buffer: buf.clone(),
             _reader: None,
-            read_error: status,
-            delivery: Default::default(),
-            send: Arc::new(SendState::new()),
-            closing: Arc::new(AtomicUsize::new(0)),
+            state,
+            session: Default::default(),
             interrupt,
         },
     );
@@ -273,14 +276,14 @@ fn attach_inner(
 }
 
 pub(crate) fn disconnect(m: &SerialManager, name: &str) {
-    let status = m.ports.lock().unwrap()[name].read_error.clone();
+    let status = m.ports.lock().unwrap()[name].state.read_error.clone();
     status.fail("mock disconnected".into());
 }
 
 // 仅供内存 MCP 测试确认请求已绑定，避免靠 sleep 猜测调度。
 pub(crate) async fn wait_for_requests(m: &SerialManager, number: usize) {
     loop {
-        let count = Arc::strong_count(&m.ports.lock().unwrap()["mock"].closing);
+        let count = Arc::strong_count(&m.ports.lock().unwrap()["mock"].session);
         if count == number + 1 {
             return;
         }

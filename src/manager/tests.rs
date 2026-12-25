@@ -1,10 +1,16 @@
 use super::mock::{Behavior, attach};
 use super::*;
 
+mod concurrency;
 mod reception;
 
 fn request(m: &SerialManager) -> PortRequest<'_> {
     m.request("mock", CancellationToken::new()).unwrap()
+}
+
+async fn hold_queue(m: &SerialManager, name: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    let io = m.ports.lock().unwrap()[name].session.io.clone();
+    io.lock_owned().await
 }
 
 fn expect_options(timeout_ms: u64) -> ExpectOptions {
@@ -29,7 +35,7 @@ async fn poll_pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
 async fn queued_io_never_moves_to_a_reopened_port() {
     let m = SerialManager::new();
     let (old, _) = attach(&m, Behavior::Normal);
-    let lock = m.io_lock.lock().await;
+    let lock = hold_queue(&m, "mock").await;
     let mut write = Box::pin(request(&m).write(b"OLD"));
     let mut configure = Box::pin(request(&m).configure(Some(9600), None, None, None, None, None));
     let mut send = Box::pin(request(&m).send_chunks(std::iter::once(Ok(vec![42])), 1, 0, None));
@@ -69,7 +75,7 @@ async fn queued_io_never_moves_to_a_reopened_port() {
 async fn concurrent_closes_do_not_remove_a_new_session() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
-    let lock = m.io_lock.lock().await;
+    let lock = hold_queue(&m, "mock").await;
     let mut first = Box::pin(m.close("mock"));
     let mut second = Box::pin(m.close("mock"));
     poll_pending(first.as_mut()).await;
@@ -90,7 +96,7 @@ async fn concurrent_closes_do_not_remove_a_new_session() {
 async fn dropping_a_close_releases_its_claim() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
-    let lock = m.io_lock.lock().await;
+    let lock = hold_queue(&m, "mock").await;
     let mut closing = Box::pin(m.close("mock"));
     poll_pending(closing.as_mut()).await;
     drop(closing);
@@ -255,10 +261,10 @@ async fn send_state_wakes_all_close_waiters() {
 }
 
 #[tokio::test]
-async fn close_rejects_new_io_before_waiting_for_the_global_lock() {
+async fn close_rejects_new_io_before_waiting_for_its_own_queue() {
     let manager = SerialManager::new();
     let (sent, _) = attach(&manager, Behavior::Normal);
-    let lock = manager.io_lock.lock().await;
+    let lock = hold_queue(&manager, "mock").await;
     let mut first = Box::pin(manager.close("mock"));
     let mut second = Box::pin(manager.close("mock"));
     poll_pending(first.as_mut()).await;
@@ -406,7 +412,7 @@ async fn cancelled_queue_releases_without_lock_or_progress_reset() {
         .await
         .unwrap();
     rx.push(b"READY");
-    let lock = m.io_lock.lock().await;
+    let lock = hold_queue(&m, "mock").await;
     let cancel = CancellationToken::new();
     let op = || m.request("mock", cancel.clone()).unwrap();
     let mut conf = Box::pin(op().configure(Some(9600), None, None, None, None, None));
@@ -594,7 +600,7 @@ async fn changed_file_while_queued_never_submits_first_chunk() {
     let writer = File::create_new(&path).unwrap();
     writer.set_len(8).unwrap();
     let chunks = ChunkIter::new(File::open(&path).unwrap(), SendMode::Text, 4, 8);
-    let lock = m.io_lock.lock().await;
+    let lock = hold_queue(&m, "mock").await;
     let mut sending = Box::pin(request(&m).send_file(chunks, 0, None));
     poll_pending(sending.as_mut()).await;
     writer.set_len(12).unwrap();

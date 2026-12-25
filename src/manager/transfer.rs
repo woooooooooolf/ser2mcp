@@ -206,22 +206,49 @@ impl PortRequest<'_> {
 
     pub(super) async fn send_chunks(
         self,
+        chunks: impl Iterator<Item = Result<Vec<u8>, IoError>>,
+        total_bytes: u64,
+        gap_ms: u64,
+        max_duration_ms: Option<u64>,
+    ) -> Result<SendFileOutcome, IoError> {
+        let (guard, ()) = self.acquire(|_| ()).await?;
+        self.send_locked(guard, chunks, total_bytes, gap_ms, max_duration_ms)
+            .await
+    }
+
+    /// 先排本连接的队，再打开文件。准备期间没有设备句柄，也不会提前重置进度。
+    pub(crate) async fn send_prepared(
+        self,
+        prepare: impl Future<Output = Result<ChunkIter, IoError>>,
+        gap_ms: u64,
+        max_duration_ms: Option<u64>,
+    ) -> Result<SendFileOutcome, IoError> {
+        let (guard, ()) = self.acquire(|_| ()).await?;
+        self.ensure_writable()?;
+        let chunks = self.wait_connected(prepare).await??;
+        // 准备完成和断线可能同时就绪。已知离线时保留上一笔传输的进度。
+        self.ensure_writable()?;
+        let total = chunks.raw_bytes();
+        self.send_locked(guard, chunks, total, gap_ms, max_duration_ms)
+            .await
+    }
+
+    async fn send_locked(
+        self,
+        _guard: tokio::sync::OwnedMutexGuard<()>,
         mut chunks: impl Iterator<Item = Result<Vec<u8>, IoError>>,
         total_bytes: u64,
         gap_ms: u64,
         max_duration_ms: Option<u64>,
     ) -> Result<SendFileOutcome, IoError> {
-        // 与关闭状态检查在同一个端口表临界区内发布 active。io_lock 保证下列
-        // 句柄在发送期间属于本次打开，关闭会先请求取消、等待退出再移除端口。
-        let (_guard, (port, buffer, mut transfer)) = self
-            .acquire(|active| {
-                (
-                    active.port.clone(),
-                    active.buffer.clone(),
-                    Transfer::start(&active.send, total_bytes),
-                )
-            })
-            .await?;
+        // 在端口表内复核关闭与身份，同时发布 active，防止 close 漏掉刚启动的传输。
+        let (port, buffer, mut transfer) = self.with_active(|active| {
+            (
+                active.port.clone(),
+                active.state.buffer.clone(),
+                Transfer::start(&active.state.send, total_bytes),
+            )
+        })?;
         let overflow_before = buffer.stats().1;
         let started = Instant::now();
         let limit = max_duration_ms.map(Duration::from_millis);
@@ -308,9 +335,9 @@ impl SerialManager {
         let active = ports
             .get(port_name)
             .ok_or_else(|| not_open(port_name).at(ErrorStage::Cancel))?;
-        let snap = active.send.snapshot();
+        let snap = active.state.send.snapshot();
         if snap.active {
-            active.send.cancel();
+            active.state.send.cancel();
         }
         Ok(snap)
     }

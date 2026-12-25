@@ -30,13 +30,14 @@ const INSTRUCTIONS: &str = r##"ser2mcp：UART 串口 MCP 服务器，原样透�
 - ok 只确认工具产生了业务结果。继续检查 result.reason、matched、read_error 和进度。未知结果不可盲目重发。
 - 只用 tools/list 声明的字段和小写枚举。可选字段不用就省略，拒绝 null。hex 支持连续字节和 0x 前缀，每组须有偶数位。
 核心流程：uart_list_ports → uart_open {port} → 交互 → uart_close {port}。
+- 同一服务实例内不同串口可独立并行，宿主需支持并发调用。同一连接按实际入队顺序执行普通读写、配置、匹配和文件发送。请求 ID 不决定顺序，依赖上一步结果时请等待它完成。
 - 除 uart_list_ports 和 uart_send_estimate 外，其余工具都需要 port；重复打开前先关闭。
 - uart_list_ports 中相同 USB serial 对应多个 COM 项时，可能是同一芯片暴露的多个串口实例，不能只凭 serial 合并；按端口名与实际功能逐一确认。
 - 打开后检查 input_discarded 和 discard_error。清除旧输入失败时不要让历史提示触发自动回复。
 - 二进制使用 mode/read_mode="hex"；终端命令和 uart_expect_send.reply 使用 text 时都应显式指定 newline，读取优先用 read_mode="text-escaped"。
 - 有设备协议定义的响应特征时用 uart_expect。matched=true 只证明 pattern 按所选原始字节/忽略 ANSI 语义命中，不代表事务成功；按终端提示符、AT 状态码、事务标识或二进制帧字段选择锚点。
 - 需要命中即回复时用 uart_expect_send；只有无稳定锚点的短响应才用 uart_exchange 的 idle 收尾。uart_exchange 保留并返回历史缓冲，但会先等到本次写入后至少一批新上行数据，才允许 idle/max_bytes 收尾。
-- reason="idle" 只表示字节流静默，不表示命令完成。不要 sleep 盲等；一次只发送一条命令。
+- reason="idle" 只表示字节流静默，不表示命令完成。不要 sleep 盲等。同一端口一次只发送一条命令。
 - read/exchange 的 max_bytes 只触发收尾。四个接收工具的 limit_bytes 限制每页原始字节数（默认 8192，最多 1048576）。new_data_observed 只反映本次捕获是否观察到新字节。
 - snapshot.remaining_bytes>0 时只用 uart_read 续取，不要重发命令。需要补读时用 uart_available 找最近快照，传 snapshot_id 和 offset 读取缺失区间。新非空捕获、clear、close 会使旧 ID 失效。
 - pending 包含快照余页和实时未读数据，不代表命令完成。断线检查 reason=device_error、read_error 及 written，用 uart_read 取尾，draining=true 时仍有尾数据在途，等 draining=false 且 pending=false 再关闭，勿自动重发。
@@ -54,8 +55,8 @@ const INSTRUCTIONS: &str = r##"ser2mcp：UART 串口 MCP 服务器，原样透�
 - 准备对端时，让它在 tty 模式切换后、紧邻接收命令前输出独立就绪标记；用 uart_expect 命中后再 send_file，不能在接收命令的 uart_write 返回后立刻推流。
 - reason 只表示服务器端结束状态；completed 不代表对端完整接收。base64 的 sent_bytes 包含编码和换行，不能与 raw_bytes 直接比较。
 - send_file 的 overflow 字段是生成返回时的上行缓冲快照，0 不等于最终无溢出；返回后再调用 uart_available / uart_read 确认最新 overflow_total。
-- ser2mcp 不主动发送 EOF。uart_send_file 默认同步阻塞至结束；长传输或宿主并发能力未知时，默认根据 estimate 与宿主调用超时显式设置 max_duration_ms 自动止损。发送期间普通 I/O/配置/expect 会等待全局 I/O 锁；宿主支持并发或后续请求仍可访问同一服务时，uart_available 可查进度，uart_send_cancel 或目标端口 uart_close 可中止。
-- uart_close 一经开始会拒绝排队的新普通 I/O/配置；返回 closed=true 后端口保持关闭，uart_write 等不会自动重开，必须显式 uart_open。
+- ser2mcp 不主动发送 EOF。uart_send_file 默认同步阻塞至结束；长传输或宿主并发能力未知时，默认根据 estimate 与宿主调用超时显式设置 max_duration_ms 自动止损。发送只占用目标连接的队列。uart_available 可查进度，uart_send_cancel 可中止活动传输。uart_clear 也能并发执行，会丢弃该连接的缓冲和快照。
+- uart_close 会先中止本连接的排队请求、文件准备、输入等待和活动发送，再等待驱动退出。返回 closed=true 后端口保持关闭，uart_write 等不会自动重开，必须显式 uart_open。
 
 详细决策与故障处理见 ser2mcp-usage SKILL；文件/固件传输见 ser2mcp-file-transfer SKILL。"##;
 
@@ -148,7 +149,7 @@ impl Ser2Mcp {
             ));
             routes.add_route(route(
                 "uart_send_file",
-                "同步发送本地普通文件。先确认路径与目标设备均在用户授权范围内，服务端不限制目录。传入估算的 file_size 作为 expected_raw_bytes 防止长度不符。仅发送打开时的内容范围，不主动发 EOF。可设 max_duration_ms 在检查点止损，取消或断线保留进度。完成后查溢出，并用对端解码后长度和哈希确认。",
+                "按目标连接的入队顺序打开并发送本地普通文件，其它串口可并行。先确认路径与目标设备均在用户授权范围内，服务端不限制目录。传入估算的 file_size 作为 expected_raw_bytes 防止长度不符。仅发送打开时的内容范围，不主动发 EOF。可设 max_duration_ms 在检查点止损，取消或断线保留进度。完成后查溢出，并用对端解码后长度和哈希确认。",
                 Access::Mutate,
                 Ser2Mcp::uart_send_file,
             ));
@@ -355,7 +356,7 @@ impl Ser2Mcp {
         self.send_from_file(args, cancel, open_send_file).await
     }
 
-    // 打开文件不占用设备锁。慢盘上无法立即中止的系统调用也不持有串口句柄。
+    // 文件准备轮到本连接后才启动。阻塞的系统调用不持有队列许可或串口句柄，取消可立即退出。
     async fn send_from_file(
         &self,
         args: SendFileArgs,
@@ -364,24 +365,26 @@ impl Ser2Mcp {
     ) -> ToolResult<SentFile> {
         let request = self.manager.request(&args.port, cancel)?;
         request.ensure_writable()?;
-        let handle = tokio::task::spawn_blocking(move || open(&args.path));
-        let (file, total) = request
-            .wait_connected(handle)
-            .await?
-            .map_err(file_task_error)??;
-        if let Some(expected) = args.expected_raw_bytes
-            && expected.0 != total
-        {
-            return Err(IoError::new(ErrorCode::FileChanged,ErrorStage::Prepare,
-                format!("源文件长度与 expected_raw_bytes 不符，预期 {} 字节，当前 {total} 字节，未发送数据",expected.0)
-            ).with_field("expected_raw_bytes"));
-        }
         let mode = args.mode;
         let chunk_size = args.chunk_size.0;
         let gap_ms = args.gap_ms.0;
         let max_duration_ms = args.max_duration_ms.map(|v| v.0);
-        let chunks = sendfile::ChunkIter::new(file, mode, chunk_size, total);
-        let transfer = request.send_file(chunks, gap_ms, max_duration_ms).await?;
+        let prepare = async move {
+            let (file, total) = tokio::task::spawn_blocking(move || open(&args.path))
+                .await
+                .map_err(file_task_error)??;
+            if let Some(expected) = args.expected_raw_bytes
+                && expected.0 != total
+            {
+                return Err(IoError::new(ErrorCode::FileChanged,ErrorStage::Prepare,
+                    format!("源文件长度与 expected_raw_bytes 不符，预期 {} 字节，当前 {total} 字节，未发送数据",expected.0)
+                ).with_field("expected_raw_bytes"));
+            }
+            Ok(sendfile::ChunkIter::new(file, mode, chunk_size, total))
+        };
+        let transfer = request
+            .send_prepared(prepare, gap_ms, max_duration_ms)
+            .await?;
         Ok(SentFile {
             transfer,
             mode,
@@ -447,5 +450,7 @@ impl ServerHandler for Ser2Mcp {
 mod contract_tests;
 #[cfg(test)]
 mod delivery_tests;
+#[cfg(test)]
+mod multiport_tests;
 #[cfg(test)]
 mod reliability;

@@ -1,18 +1,18 @@
 //! 串口管理器：打开/配置/事件驱动读线程/写/读取/期待匹配/文件发送（uart_send_file 系列）。
-//! 支持同时打开多个串口，以端口名为句柄；普通 I/O、配置、期待与关闭调用通过
-//! 全局 `io_lock` 串行化，状态查询、清缓冲与发送取消不持有该锁。
+//! 每次打开拥有独立的 FIFO 队列，端口名只用于查找当前连接。
+//! 状态查询、清缓冲与发送取消不排队。关闭会先中止本连接的等待者。
 //!
 //! 架构：
 //! ```text
 //! 上行：串口 ──► 事件驱动读线程(生产者) ──► RingBuf(有界环形缓冲) ──► uart_read/uart_exchange/uart_expect(消费者)
-//! 下行：uart_write / uart_send_file ──► 写句柄（io_lock 临界区内循环写 + flush）──► 串口
+//! 下行：uart_write / uart_send_file ──► 写句柄（本连接内循环写 + flush）──► 串口
 //! ```
 //! - 读线程只做“读串口 → 写缓冲”，退出时发布读错，唤醒等待者。
 //! - 普通读取和匹配共享一个可重读快照，后续数据仍进入活动环形缓冲。
 //! - 缓冲写满后覆盖最旧数据并累计溢出计数，数据缺口可被上层检测；
-//! - 写/读/交换/配置/期待/文件发送/关闭经 `io_lock` 串行化；关闭一经开始，后续
+//! - 同一连接内的读写、交换、配置、匹配与文件发送有序执行。关闭一经开始，后续
 //!   排队的普通 I/O/配置及仍在等输入的请求会中止，已提交的驱动写入不能撤回；
-//! - available/clear/cancel 不持有该锁，可在文件发送期间查询、清缓冲或请求取消；
+//! - available/clear/cancel 不进入队列，可在文件发送期间查询、清缓冲或请求取消；
 //! - 文件发送每片检查点检测：可选时限、取消标志（uart_send_cancel / uart_close）、
 //!   客户端取消令牌、端口是否仍打开、读线程致命错误（设备物理断开等）。
 
@@ -69,13 +69,11 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
 pub const MAX_READ_TIMEOUT_MS: u64 = 300_000;
 /// `uart_expect` / `uart_expect_send` 的 `timeout_ms` 上限（毫秒，5 分钟）。
 ///
-/// expect 持有 `io_lock` 直到超时返回，期间其它需要该锁的工具调用排队；
-/// 上限防止 LLM 传入任意大值导致工具面长时间不可用。
+/// 限制匹配占用本连接队列的时间。其它串口仍可独立工作。
 pub const MAX_EXPECT_TIMEOUT_MS: u64 = MAX_READ_TIMEOUT_MS;
 /// `uart_send_file` 的 `gap_ms` 上限（毫秒，1 分钟）。
 ///
-/// 发送期间持有 `io_lock`，过大的片间间隔会让其它需要该锁的工具调用长时间排队；
-/// 上限防止 LLM 传入任意大值导致工具面不可用。
+/// 文件发送独占本连接的普通 I/O，限制过长的片间等待。
 pub const MAX_SEND_GAP_MS: u64 = 60_000;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -341,30 +339,44 @@ pub struct SendFileOutcome {
     pub device_error: Option<String>,
 }
 
-/// 每次打开都新建独立的关闭计数，用 Arc 的身份区分同名端口的不同连接。
+/// 每次打开新建。请求只绑定本代队列，不持有驱动或读线程。
+#[derive(Default)]
+struct SessionQueue {
+    io: Arc<tokio::sync::Mutex<()>>,
+    closing: AtomicUsize,
+}
+
 struct ActivePort {
     // 先停止并回收读线程，再释放最后的写入句柄。
     _reader: Option<ReaderThread>,
     port: PortHandle,
-    config: PortConfig,
+    state: PortState,
+    session: Arc<SessionQueue>,
+    // 同一次关闭唤醒所有已绑定的普通请求。撤销关闭后，新请求使用新的令牌。
+    interrupt: CancellationToken,
+}
+
+/// 捕获本次打开的配置和状态引用，释放端口表锁后才访问交付锁与环形缓冲。
+/// 此视图既不占用 I/O 队列，也不延长驱动句柄的寿命。
+#[derive(Clone)]
+struct PortState {
+    // 只在发布或采样时加锁，绝不跨越驱动调用。
+    config: Arc<Mutex<PortConfig>>,
     port_name: String,
     buffer: Arc<RingBuf>,
     read_error: ReaderStatus,
     discard: Option<Result<(), String>>,
     delivery: Arc<Mutex<Delivery>>,
     send: Arc<SendState>,
-    closing: Arc<AtomicUsize>,
-    // 同一次关闭唤醒所有已绑定的普通请求。撤销关闭后，新请求使用新的令牌。
-    interrupt: CancellationToken,
 }
-impl ActivePort {
-    // 由持有端口表锁的调用方从已确认的连接直接采样，避免重开后按名称误读另一会话。
+
+impl PortState {
     fn snapshot(&self) -> AvailableInfo {
         let delivery = self.delivery.lock().unwrap();
         let (read_error, draining) = self.read_error.snapshot();
         let (live, overflow_total) = self.buffer.stats();
         let buffered = live + delivery.remaining();
-        let cfg = &self.config;
+        let cfg = self.config.lock().unwrap();
         AvailableInfo {
             open: true,
             input_discarded: self.discard.as_ref().map(Result::is_ok),
@@ -404,16 +416,18 @@ impl ActivePort {
             send: self.send.snapshot(),
         }
     }
+}
 
+impl ActivePort {
     /// 关闭开始后，不允许排队的普通 I/O/配置在最终释放句柄前继续执行。
     fn ensure_io_allowed(&self) -> Result<(), IoError> {
-        if self.closing.load(Ordering::SeqCst) != 0 {
+        if self.session.closing.load(Ordering::SeqCst) != 0 {
             Err(IoError::new(
                 ErrorCode::PortClosing,
                 ErrorStage::Prepare,
                 format!(
                     "端口 {} 正在关闭，拒绝新的 I/O；请等待 uart_close 返回后再按需 uart_open",
-                    self.port_name
+                    self.state.port_name
                 ),
             )
             .with_field("port"))
@@ -427,8 +441,6 @@ impl ActivePort {
 #[derive(Default)]
 pub struct SerialManager {
     ports: Mutex<HashMap<String, ActivePort>>,
-    /// 串行化普通 I/O、配置、期待、文件发送与关闭调用。
-    io_lock: tokio::sync::Mutex<()>,
 }
 
 impl SerialManager {
@@ -472,8 +484,13 @@ impl SerialManager {
 
     /// 运行状态快照。
     pub fn available(&self, port_name: &str) -> AvailableInfo {
-        let ports = self.ports.lock().unwrap();
-        match ports.get(port_name) {
+        let state = self
+            .ports
+            .lock()
+            .unwrap()
+            .get(port_name)
+            .map(|p| p.state.clone());
+        match state {
             None => AvailableInfo {
                 open: false,
                 input_discarded: None,
@@ -494,7 +511,7 @@ impl SerialManager {
                 draining: false,
                 send: SendProgress::default(),
             },
-            Some(active) => active.snapshot(),
+            Some(state) => state.snapshot(),
         }
     }
 }
@@ -533,7 +550,7 @@ fn stop_bits_to_u8(v: StopBits) -> u8 {
     }
 }
 
-/// 调用方持有全局 I/O 锁。短写后复查停止原因，仅累计驱动明确接受的字节数。
+/// 调用方持有当前连接的独占许可。短写后复查停止原因，仅累计驱动明确接受的字节数。
 fn write_locked(
     port: &PortHandle,
     data: &[u8],
