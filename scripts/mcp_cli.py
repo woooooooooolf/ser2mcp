@@ -9,14 +9,19 @@
 动作序列是 JSON 数组，每项 {"tool": "...", "args": {...}}：
   [
     {"tool": "uart_open",     "args": {"port": "COM27", "baudrate": 115200}},
-    {"tool": "uart_exchange", "args": {"port": "COM27", "data": "ls /", "mode": "text",
+    {"tool": "uart_exchange", "follow_pages": true, "args": {"port": "COM27", "data": "ls /", "mode": "text",
                                        "newline": "crlf", "read_mode": "text-escaped"}},
     {"tool": "uart_close",    "args": {"port": "COM27"}}
   ]
 
 每个动作的完整 JSON 响应打印一行（{tool, ok, result|error}）。
+uart_read、uart_exchange、uart_expect、uart_expect_send 可在动作顶层设 follow_pages=true。
+默认只输出一次；开启后在同一进程中读到当前快照末尾，每页各一行，首行标原工具，
+续页标 uart_read，沿用 read_mode、limit_bytes。按原始字节 offset + bytes 推进，
+重读旧页也从该页末尾接续。不会追读实时数据。开启时工具失败或分页异常即退出 1。
 进程在整个动作序列内保持（串口状态不丢失）。
-动作的 timeout 以秒计。等待超时后服务端操作仍可能执行，避免自动重发。
+动作的 timeout 以秒计，原调用与每次续页分别计时，默认每次 120 秒。客户端等待超时时请求取消并终止序列，已提交的写入仍可能执行。
+工具正常返回的 matched=false 或 reason=timeout 不会中止序列，依赖这些条件的动作请分开判断。
 """
 import json
 import subprocess
@@ -87,7 +92,17 @@ class McpCli:
                 return reply.result(timeout=timeout)
             except FutureTimeout:
                 label = params.get("name", method)
-                raise TimeoutError(f"{label} 调用超时（{timeout}s）") from None
+                if method == "tools/call" and not reply.done():
+                    # 等待超时与服务端停止执行是两件事。通知只针对本次调用，绝不取消 initialize。
+                    try:
+                        self._send({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/cancelled",
+                            "params": {"requestId": rid, "reason": "client timeout"},
+                        })
+                    except OSError:
+                        pass  # 连接可能已关闭，保留最初的超时原因。
+                raise TimeoutError(f"{label} 调用超时（{timeout}s），执行结果未知") from None
         finally:
             with self._lock:
                 self.pending.pop(rid)
@@ -131,6 +146,71 @@ def report_failure(tool: str, error: Exception) -> None:
     print(json.dumps({"tool": tool, "ok": False, "error": str(error)}, ensure_ascii=False))
 
 
+RECEIVE_TOOLS = {"uart_read", "uart_exchange", "uart_expect", "uart_expect_send"}
+
+
+def next_page(tool: str, result: dict, args: dict, previous_total):
+    if not isinstance(result, dict) or "snapshot" not in result:
+        raise ValueError("接收结果缺少 snapshot")
+    snapshot = result["snapshot"]
+    count = result.get("bytes")
+    offset = result.get("offset")
+    if type(count) is not int or type(offset) is not int or offset < 0:
+        raise ValueError("无效的页位置或字节数")
+    if snapshot is None and not count and not offset and args.get("snapshot_id") is None:
+        return None
+    if not isinstance(snapshot, dict):
+        raise ValueError("缺少有效快照")
+    sid = snapshot.get("id")
+    total = snapshot.get("total_bytes")
+    expected_id = args.get("snapshot_id")
+    if not isinstance(sid, str) or not sid.strip() or (expected_id is not None and sid != expected_id):
+        raise ValueError("快照 ID 无效或已改变")
+    if type(total) is not int or (previous_total is not None and total != previous_total):
+        raise ValueError("快照总长度无效或已改变")
+    # 无游标的 uart_read 可能直接返回上一批尚未交付的下一页。
+    expected = args.get("offset")
+    resumed = tool == "uart_read" and result.get("reason") in ("page", "device_error")
+    if expected is None and not resumed:
+        expected = 0
+    if expected is not None and offset != expected:
+        raise ValueError("快照页偏移不符")
+    end = offset + count
+    if count <= 0 or end > total:
+        raise ValueError("快照页未推进或越界")
+    if end == total:
+        return None
+    # 复读时 next_offset 可能已在更远处，不能据此跳过中间页。
+    cursor = {key: args[key] for key in ("port", "read_mode", "limit_bytes") if key in args}
+    cursor.update(snapshot_id=sid, offset=end)
+    return cursor
+
+
+def run_action(cli: McpCli, act: dict) -> bool:
+    tool = act["tool"]
+    args = act.get("args", {})
+    timeout = act.get("timeout", 120.0)
+    follow = act.get("follow_pages") is True and tool in RECEIVE_TOOLS
+    total = None
+    while True:
+        try:
+            out = cli.call(tool, args, timeout=timeout)
+        except OSError as e:
+            report_failure(tool, e)
+            return False
+        cursor = None
+        if follow and out["ok"]:
+            try:
+                cursor = next_page(tool, out["result"], args, total)
+            except ValueError as e:
+                out.update(ok=False, error=str(e))
+        print(json.dumps({"tool": tool, **out}, ensure_ascii=False), flush=follow)
+        if cursor is None:
+            return not follow or out["ok"]
+        total = out["result"]["snapshot"]["total_bytes"]
+        tool, args = "uart_read", cursor
+
+
 def main():
     # Windows 控制台默认 GBK，板端输出可能含任意 UTF-8 字符，统一 UTF-8 输出。
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -155,17 +235,8 @@ def main():
                           "server": init["result"].get("serverInfo", {})},
                          ensure_ascii=False))
         for act in actions:
-            tool = act["tool"]
-            args = act.get("args", {})
-            timeout = act.get("timeout", 120.0)
-            try:
-                out = cli.call(tool, args, timeout=timeout)
-            except TimeoutError as e:
-                out = {"ok": False, "error": str(e)}
-            except OSError as e:
-                report_failure(tool, e)
+            if not run_action(cli, act):
                 sys.exit(1)
-            print(json.dumps({"tool": tool, **out}, ensure_ascii=False))
     finally:
         cli.close()
 
