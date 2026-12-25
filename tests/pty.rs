@@ -5,7 +5,8 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use ser2mcp::manager::{
-    ExpectOptions, ExpectReason, MatchScope, PageSize, PortConfig, ReadReason, SerialManager,
+    ErrorCode, ErrorStage, ExpectOptions, ExpectReason, MatchScope, PageSize, PortConfig,
+    ReadReason, SerialManager,
 };
 use serialport::{SerialPort, TTYPort};
 
@@ -81,6 +82,16 @@ async fn pty_hangup_is_reported_and_close_still_completes() {
     })
     .await
     .expect("挂断后应记录读线程错误");
+    let error = manager
+        .request(&name, Default::default())
+        .unwrap()
+        .write(b"GO")
+        .await
+        .expect_err("已知断线时应在写入前拒绝");
+    assert_eq!(
+        (error.code, error.stage, error.written),
+        (ErrorCode::DeviceDisconnected, ErrorStage::Prepare, 0)
+    );
     manager.close(&name).await.unwrap();
     assert!(!manager.available(&name).open);
 }

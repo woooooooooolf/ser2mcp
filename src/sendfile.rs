@@ -3,6 +3,7 @@
 //! 设计原则（透明原则）：只负责"把文件字节发出去"，不解析数据格式、
 //! 不做 CRC/固件协议、不主动发 EOF——需要时由模型在宿主侧或对话内组织。
 
+use crate::manager::{ErrorCode, ErrorStage, IoError};
 use std::fs::File;
 use std::io::Read;
 
@@ -17,7 +18,9 @@ pub const DEFAULT_CHUNK_SIZE: usize = 256;
 pub const MAX_CHUNK_SIZE: usize = 1024 * 1024;
 
 /// 发送编码模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(inline)]
 pub enum SendMode {
     /// 原样按字节发送（默认）。
     Text,
@@ -25,13 +28,21 @@ pub enum SendMode {
     Base64,
 }
 
+// 只接受与 Schema 一致的小写 JSON 字符串，拒绝外部标签对象等枚举替代写法。
+impl<'de> serde::Deserialize<'de> for SendMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
 impl SendMode {
-    /// 解析编码模式字符串（text / base64，大小写不敏感）。
+    /// 严格按接口声明的小写字符串解析发送模式。
     pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
+        match s {
             "text" => Ok(Self::Text),
             "base64" => Ok(Self::Base64),
-            other => Err(format!("mode 必须是 text 或 base64，收到 {other:?}")),
+            _ => Err("mode 必须为 text 或 base64".into()),
         }
     }
 
@@ -45,17 +56,21 @@ impl SendMode {
 }
 
 /// 耗时/字节数估算结果（`uart_send_estimate` 返回值）。
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Estimate {
     /// 原始文件字节数。
     pub file_size: u64,
     /// 编码模式（text/base64）。
-    pub mode: String,
+    pub mode: SendMode,
     /// 分片大小（原始字节）。
+    #[schemars(range(min = 1, max = MAX_CHUNK_SIZE))]
     pub chunk_size: usize,
     /// 每片写完后的间隔（毫秒），包括最后一片。
+    #[schemars(range(max = crate::manager::MAX_SEND_GAP_MS))]
     pub gap_ms: u64,
     /// 波特率。
+    #[schemars(range(min = crate::manager::MIN_BAUDRATE, max = crate::manager::MAX_BAUDRATE))]
     pub baudrate: u32,
     /// 预计写入串口的字节数（base64 模式含换行）。
     pub est_sent_bytes: u64,
@@ -75,18 +90,36 @@ pub fn estimate(
     chunk_size: usize,
     gap_ms: u64,
     baudrate: u32,
-) -> Estimate {
-    let chunk_size = chunk_size.clamp(1, MAX_CHUNK_SIZE);
+) -> Result<Estimate, IoError> {
+    if !(1..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+        return Err(IoError::new(
+            ErrorCode::InvalidArgument,
+            ErrorStage::Validate,
+            "分片长度超出范围",
+        )
+        .with_field("chunk_size"));
+    }
+    crate::manager::parse_baudrate(baudrate).map_err(|e| {
+        IoError::new(ErrorCode::InvalidArgument, ErrorStage::Validate, e).with_field("baudrate")
+    })?;
+    if gap_ms > crate::manager::MAX_SEND_GAP_MS {
+        return Err(IoError::new(
+            ErrorCode::InvalidArgument,
+            ErrorStage::Validate,
+            "片间间隔超出范围",
+        )
+        .with_field("gap_ms"));
+    }
     let raw_chunks = file_size.div_ceil(chunk_size as u64);
     let (sent_bytes, chunks, formula) = match mode {
         SendMode::Text => (
-            file_size,
+            u128::from(file_size),
             raw_chunks,
             "text: sent = file_size; chunks = ceil(file_size/chunk_size); time_ms = floor(sent × 10000 / baudrate) + chunks × gap_ms",
         ),
         SendMode::Base64 => {
-            let enc = file_size.div_ceil(3) * 4;
-            let newlines = enc.div_ceil(BASE64_LINE_WIDTH as u64);
+            let enc = u128::from(file_size).div_ceil(3) * 4;
+            let newlines = enc.div_ceil(BASE64_LINE_WIDTH as u128);
             (
                 enc + newlines,
                 estimate_base64_chunks(file_size, chunk_size as u64),
@@ -94,18 +127,28 @@ pub fn estimate(
             )
         }
     };
-    let time_ms = sent_bytes * 10 * 1000 / (baudrate.max(1) as u64) + chunks * gap_ms;
-    Estimate {
+    // 稀疏文件的字节数乘 10000 后可能超出 u64，即使最终的商仍能表示。
+    let overflow = || {
+        IoError::new(
+            ErrorCode::EstimateOverflow,
+            ErrorStage::Estimate,
+            "文件字节数或耗时超出可表示范围",
+        )
+    };
+    let time_ms = (sent_bytes * 10_000 / u128::from(baudrate))
+        .checked_add(u128::from(chunks) * u128::from(gap_ms))
+        .ok_or_else(overflow)?;
+    Ok(Estimate {
         file_size,
-        mode: mode.as_str().into(),
+        mode,
         chunk_size,
         gap_ms,
         baudrate,
-        est_sent_bytes: sent_bytes,
+        est_sent_bytes: u64::try_from(sent_bytes).map_err(|_| overflow())?,
         est_chunks: chunks,
-        est_time_ms: time_ms,
+        est_time_ms: u64::try_from(time_ms).map_err(|_| overflow())?,
         formula: formula.into(),
-    }
+    })
 }
 
 /// 根据文件大小和原始分片大小，计算 [`ChunkIter`] 在 base64 模式下实际产出的
@@ -147,6 +190,14 @@ pub struct ChunkIter {
     done: bool,
 }
 
+fn file_changed(message: String) -> IoError {
+    IoError::new(ErrorCode::FileChanged, ErrorStage::FileRead, message).with_field("path")
+}
+
+fn file_read_failed(message: String) -> IoError {
+    IoError::new(ErrorCode::FileReadFailed, ErrorStage::FileRead, message).with_field("path")
+}
+
 impl ChunkIter {
     /// 创建分片迭代器（`chunk_size` 限制在 1..=`MAX_CHUNK_SIZE`）。
     /// raw_bytes 必须来自打开时的同一文件句柄。文件指针应在起点。
@@ -170,18 +221,18 @@ impl ChunkIter {
     }
 
     // 首片前复核排队期间的变动。最后一片后检查 EOF，绝不把约定范围外的字节送给驱动。
-    fn read_full(&mut self) -> Result<Option<Vec<u8>>, String> {
+    fn read_full(&mut self) -> Result<Option<Vec<u8>>, IoError> {
         if self.remaining == self.raw_bytes || self.remaining == 0 {
             let len = self
                 .file
                 .metadata()
-                .map_err(|e| format!("复核文件长度失败: {e}"))?
+                .map_err(|e| file_read_failed(format!("复核文件长度失败: {e}")))?
                 .len();
             if len != self.raw_bytes {
-                return Err(format!(
+                return Err(file_changed(format!(
                     "源文件长度变化，预期 {} 字节，当前 {len} 字节",
                     self.raw_bytes
-                ));
+                )));
             }
         }
         if self.remaining == 0 {
@@ -190,10 +241,13 @@ impl ChunkIter {
             if self
                 .file
                 .read(&mut extra)
-                .map_err(|e| format!("检查文件结尾失败: {e}"))?
+                .map_err(|e| file_read_failed(format!("检查文件结尾失败: {e}")))?
                 != 0
             {
-                return Err(format!("源文件内容超过约定的 {} 字节", self.raw_bytes));
+                return Err(file_changed(format!(
+                    "源文件内容超过约定的 {} 字节",
+                    self.raw_bytes
+                )));
             }
             return Ok(None);
         }
@@ -201,9 +255,9 @@ impl ChunkIter {
         let mut data = vec![0; n];
         self.file.read_exact(&mut data).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                format!("源文件提前结束，预期 {} 字节", self.raw_bytes)
+                file_changed(format!("源文件提前结束，预期 {} 字节", self.raw_bytes))
             } else {
-                format!("读取文件失败: {e}")
+                file_read_failed(format!("读取文件失败: {e}"))
             }
         })?;
         self.remaining -= n as u64;
@@ -256,7 +310,7 @@ impl ChunkIter {
 }
 
 impl Iterator for ChunkIter {
-    type Item = Result<Vec<u8>, String>;
+    type Item = Result<Vec<u8>, IoError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
@@ -329,6 +383,21 @@ mod tests {
             .collect();
         let _ = std::fs::remove_file(&path);
         out
+    }
+
+    #[test]
+    fn send_mode_json_is_a_lowercase_string() {
+        for expected in [SendMode::Text, SendMode::Base64] {
+            let value = serde_json::to_value(expected).unwrap();
+            assert_eq!(value, expected.as_str());
+            assert_eq!(serde_json::from_value::<SendMode>(value).unwrap(), expected);
+        }
+        for invalid in [r#""TEXT""#, r#""Base64""#, r#"{"text":null}"#, "0", "null"] {
+            assert!(
+                serde_json::from_str::<SendMode>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -429,13 +498,26 @@ mod tests {
     }
 
     #[test]
+    fn estimate_does_not_wrap_for_large_sparse_inputs() {
+        let e = estimate(SendMode::Text, 2_000_000_000_000_000, 256, 0, 4_000_000).unwrap();
+        assert_eq!(e.est_time_ms, 5_000_000_000_000);
+        for mode in [SendMode::Text, SendMode::Base64] {
+            let e = estimate(mode, u64::MAX, 1, 60_000, 50).unwrap_err();
+            assert_eq!(
+                (e.code, e.stage),
+                (ErrorCode::EstimateOverflow, ErrorStage::Estimate)
+            );
+        }
+    }
+
+    #[test]
     fn estimate_formula_sane() {
-        let e = estimate(SendMode::Text, 1152, 256, 0, 115200);
+        let e = estimate(SendMode::Text, 1152, 256, 0, 115200).unwrap();
         assert_eq!(e.est_sent_bytes, 1152);
         assert_eq!(e.est_chunks, 5);
         // 1152 字节 × 10 bit / 115200 = 0.1s = 100ms
         assert_eq!(e.est_time_ms, 100);
-        let e = estimate(SendMode::Base64, 3, 256, 0, 115200);
+        let e = estimate(SendMode::Base64, 3, 256, 0, 115200).unwrap();
         // 3 字节 → 4 字符 base64，1 行换行
         assert_eq!(e.est_sent_bytes, 5);
         assert_eq!(e.est_chunks, 2); // 编码片 + 末尾换行片
@@ -448,8 +530,9 @@ mod tests {
             let data = vec![0x41; size];
             for chunk_size in [1usize, 2, 3, 4, 5, 7, 57, 76, 256] {
                 let actual = chunks_of(&data, SendMode::Base64, chunk_size).len() as u64;
-                let estimated =
-                    estimate(SendMode::Base64, size as u64, chunk_size, 0, 115200).est_chunks;
+                let estimated = estimate(SendMode::Base64, size as u64, chunk_size, 0, 115200)
+                    .unwrap()
+                    .est_chunks;
                 assert_eq!(estimated, actual, "size={size}, chunk_size={chunk_size}");
             }
         }

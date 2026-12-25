@@ -25,8 +25,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 anyhow = "1.0"
 base64 = "0.23"
 tokio-util = "0.7"
+serde_path_to_error = "0.1.20"
 
 [dev-dependencies]
+jsonschema = { version = "0.67.0", default-features = false }
 rmcp = { version = "3.4.0", features = ["client", "transport-child-process"] }
 
 [target."cfg(unix)".dependencies]

@@ -6,18 +6,12 @@
 
 mod common;
 use common::{TempFile, call, connect};
-use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-fn structured_error_of(r: &CallToolResult) -> Option<String> {
-    r.structured_content
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(|e| e.as_str())
-        .map(String::from)
-}
+
+const CLOSED: &str = "COM_SER2MCP_NONEXISTENT";
 
 #[tokio::test]
-async fn e2e_tool_registration_and_errors() {
+async fn e2e_tool_registration_matches_shipped_skills() {
     let client = connect().await.expect("连接 ser2mcp 失败");
 
     // 1. 工具注册：应包含全部 14 个工具
@@ -113,615 +107,321 @@ async fn e2e_tool_registration_and_errors() {
         );
     }
 
-    // 工具应带 description 与参数 schema
-    let open_tool = tools
-        .tools
-        .iter()
-        .find(|t| t.name == "uart_open")
-        .expect("缺少 uart_open");
-    assert!(open_tool.description.is_some());
-    assert!(!open_tool.input_schema.is_empty());
-
-    // 带参工具的 Schema 应与运行时校验一致：拒绝未知字段。
-    for tool in tools
-        .tools
-        .iter()
-        .filter(|tool| tool.name != "uart_list_ports")
-    {
+    for tool in &tools.tools {
+        assert!(tool.description.as_deref().is_some_and(|s| !s.is_empty()));
         assert_eq!(
             tool.input_schema.get("additionalProperties"),
             Some(&json!(false)),
-            "{} 的 Schema 应显式拒绝未知字段: {:?}",
-            tool.name,
-            tool.input_schema
+            "{}",
+            tool.name
         );
+        let output = tool.output_schema.as_ref().expect("缺少 outputSchema");
+        assert_eq!(output["type"], "object");
+        assert_eq!(output["title"], "Ser2McpResponseV1");
+        assert!(tool.annotations.is_some(), "{} 缺少 annotations", tool.name);
     }
-    let configure_tool = tools
-        .tools
-        .iter()
-        .find(|tool| tool.name == "uart_configure")
-        .expect("缺少 uart_configure");
-    assert!(
-        configure_tool.input_schema["properties"]
-            .get("buffer_size")
-            .is_none(),
-        "buffer_size 只能在 uart_open 设置"
-    );
-    let expect_send_tool = tools
-        .tools
-        .iter()
-        .find(|tool| tool.name == "uart_expect_send")
-        .expect("缺少 uart_expect_send");
-    assert!(
-        expect_send_tool.input_schema["properties"]
-            .get("newline")
-            .is_some(),
-        "uart_expect_send Schema 应暴露 newline"
-    );
-    assert!(
-        expect_send_tool.input_schema["properties"]
-            .get("match_scope")
-            .is_some(),
-        "uart_expect_send Schema 应暴露 match_scope"
-    );
-    assert!(
-        expect_send_tool.input_schema["properties"]
-            .get("ignore_ansi")
-            .is_some(),
-        "uart_expect_send Schema 应暴露 ignore_ansi"
-    );
-    let expect_tool = tools
-        .tools
-        .iter()
-        .find(|t| t.name == "uart_expect")
-        .expect("缺少 uart_expect");
-    assert!(
-        expect_tool.input_schema["properties"]
-            .get("match_scope")
-            .is_some(),
-        "uart_expect Schema 应暴露 match_scope"
-    );
-    assert!(
-        expect_tool.input_schema["properties"]
-            .get("ignore_ansi")
-            .is_some(),
-        "uart_expect Schema 应暴露 ignore_ansi"
-    );
-    let send_file_tool = tools
+    let file = tools
         .tools
         .iter()
         .find(|t| t.name == "uart_send_file")
-        .expect("缺少 uart_send_file");
-    assert!(
-        send_file_tool.input_schema["properties"]
-            .get("max_duration_ms")
-            .is_some(),
-        "uart_send_file Schema 应暴露 max_duration_ms"
-    );
-
+        .unwrap();
     assert_eq!(
-        send_file_tool.input_schema["properties"]["expected_raw_bytes"]["minimum"],
-        0
+        file.input_schema["properties"]["expected_raw_bytes"]["minimum"].as_f64(),
+        Some(0.0)
     );
     assert!(
-        send_file_tool
-            .description
+        file.description
             .as_deref()
             .unwrap()
             .contains("expected_raw_bytes")
     );
-
-    // 2. uart_list_ports：无硬件也应成功（返回数组，可能为空）
-    let r = call(&client, "uart_list_ports", json!({}))
-        .await
-        .expect("list_ports 调用失败");
-    assert!(!r.is_error.unwrap_or(false));
-    let ports = r
-        .structured_content
-        .as_ref()
-        .and_then(|v| v.get("ports"))
-        .expect("应返回 ports 数组");
-    assert!(ports.is_array());
-
-    // 3. uart_available：未打开时 open=false
-    let r = call(
-        &client,
-        "uart_available",
-        json!({"port": "COM_SER2MCP_NONEXISTENT"}),
-    )
-    .await
-    .expect("available 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
-    assert_eq!(v["open"], json!(false));
-    assert_eq!(v["pending"], json!(false));
-
-    // 4. uart_read 未打开 → 工具级错误（结构化 error）
-    let r = call(
-        &client,
-        "uart_read",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "timeout_ms": 100}),
-    )
-    .await
-    .expect("read 调用失败");
-    assert!(r.is_error.unwrap_or(false));
     assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开")
+        matches!(
+            common::rpc_call(&client, "uart_nonexistent_tool", json!({})).await,
+            Err(rmcp::service::ServiceError::McpError(_))
+        ),
+        "未知工具应返回 JSON-RPC 错误"
     );
-
-    // 5. uart_write 未打开 → 工具级错误
-    let r = call(
-        &client,
-        "uart_write",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "data": "41"}),
-    )
-    .await
-    .expect("write 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-
-    // 6. 参数校验：非法 hex → 协议级 invalid_params（call_tool 返回 Err）
-    let r = call(
-        &client,
-        "uart_write",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "data": "zz"}),
-    )
-    .await;
-    assert!(r.is_err(), "非法 hex 应触发 invalid_params: {r:?}");
-
-    // 7. 参数校验：非法 mode → 协议级错误
-    let r = call(
-        &client,
-        "uart_read",
-        json!({
-            "port": "COM_SER2MCP_NONEXISTENT",
-            "read_mode": "base64",
-            "timeout_ms": 100
-        }),
-    )
-    .await;
-    assert!(r.is_err(), "非法 read_mode 应触发 invalid_params");
-
-    // 8. uart_open 不存在的端口 → 工具级错误
-    let r = call(
-        &client,
-        "uart_open",
-        json!({"port": "COM_SER2MCP_NONEXISTENT"}),
-    )
-    .await
-    .expect("open 调用失败");
-    assert!(r.is_error.unwrap_or(false), "打开不存在的端口应报错: {r:?}");
-    assert!(structured_error_of(&r).is_some());
-
-    // 9. 打开失败后状态仍为未打开
-    let r = call(
-        &client,
-        "uart_available",
-        json!({"port": "COM_SER2MCP_NONEXISTENT"}),
-    )
-    .await
-    .expect("available 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
-    assert_eq!(v["open"], json!(false));
-
-    // 10. uart_close 未打开 → 工具级错误
-    let r = call(
-        &client,
-        "uart_close",
-        json!({"port": "COM_SER2MCP_NONEXISTENT"}),
-    )
-    .await
-    .expect("close 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-
-    // 11. uart_expect 未打开 → 工具级错误
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "timeout_ms": 100}),
-    )
-    .await
-    .expect("expect 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-    assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开")
-    );
-
-    // 12. uart_expect_send 未打开 → 工具级错误
-    let r = call(
-        &client,
-        "uart_expect_send",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "reply": "0D 0A", "timeout_ms": 100}),
-    )
-    .await
-    .expect("expect_send 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-
-    // 13. 参数校验：空 pattern → 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": ""}),
-    )
-    .await;
-    assert!(r.is_err(), "空 pattern 应触发 invalid_params: {r:?}");
-
-    // 14. 参数校验：非法 hex pattern → 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "zz"}),
-    )
-    .await;
-    assert!(r.is_err(), "非法 hex pattern 应触发 invalid_params");
-
-    // 15. 参数校验：uart_expect_send 空 reply → 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_expect_send",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "reply": ""}),
-    )
-    .await;
-    assert!(r.is_err(), "空 reply 应触发 invalid_params: {r:?}");
-
-    // 16. 参数校验：非法 pattern_mode → 协议级错误
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "pattern_mode": "base64"}),
-    )
-    .await;
-    assert!(r.is_err(), "非法 pattern_mode 应触发 invalid_params");
-
-    // match_scope 只接受 buffer/new；合法的 new 应继续进入端口检查。
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "match_scope": "future"}),
-    )
-    .await;
-    assert!(r.is_err(), "非法 match_scope 应触发 invalid_params");
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "match_scope": "new", "ignore_ansi": true, "timeout_ms": 100}),
-    )
-    .await
-    .expect("合法 match_scope/ignore_ansi 应进入端口检查");
-    assert!(r.is_error.unwrap_or(false));
-
-    // 17. 参数校验：timeout_ms 超上限 → 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "timeout_ms": 999999999}),
-    )
-    .await;
-    assert!(r.is_err(), "timeout_ms 超上限应触发 invalid_params");
-
-    // 18. 资源参数超上限必须在进入串口/文件操作前拒绝
-    let r = call(
-        &client,
-        "uart_open",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "buffer_size": 16 * 1024 * 1024 + 1}),
-    )
-    .await;
-    assert!(r.is_err(), "buffer_size 超上限应触发 invalid_params");
-
-    let r = call(
-        &client,
-        "uart_send_estimate",
-        json!({"path": "missing.bin", "chunk_size": 1024 * 1024 + 1}),
-    )
-    .await;
-    assert!(r.is_err(), "chunk_size 超上限应触发 invalid_params");
-
-    let r = call(
-        &client,
-        "uart_read",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "timeout_ms": 300001}),
-    )
-    .await;
-    assert!(
-        r.is_err(),
-        "uart_read timeout_ms 超上限应触发 invalid_params"
-    );
-
-    let r = call(
-        &client,
-        "uart_exchange",
-        json!({
-            "port": "COM_SER2MCP_NONEXISTENT",
-            "data": "x",
-            "mode": "text",
-            "timeout_ms": 300001
-        }),
-    )
-    .await;
-    assert!(
-        r.is_err(),
-        "uart_exchange timeout_ms 超上限应触发 invalid_params"
-    );
-
-    client.cancel().await.expect("关闭客户端失败");
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]
-async fn e2e_text_escaped_and_newline_params() {
-    let client = connect().await.expect("连接 ser2mcp 失败");
-
-    // 1. 发送侧拒绝 text-escaped（仅返回侧可用）→ 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_write",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "data": "x", "mode": "text-escaped"}),
-    )
-    .await;
-    assert!(
-        r.is_err(),
-        "发送侧 text-escaped 应触发 invalid_params: {r:?}"
-    );
-
-    // 2. 非法 newline 值 → 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_write",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "data": "x", "newline": "cr"}),
-    )
-    .await;
-    assert!(r.is_err(), "非法 newline 应触发 invalid_params: {r:?}");
-
-    // 3. read_mode=text-escaped 为合法值：未打开端口应报"未打开"（工具级错误）而非模式错误
-    let r = call(
-        &client,
-        "uart_read",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "read_mode": "text-escaped", "timeout_ms": 100}),
-    )
-    .await
-    .expect("read 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-    assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开"),
-        "read_mode=text-escaped 应合法，收到参数错误: {r:?}"
-    );
-
-    // 4. newline=crlf 为合法值：同样应报"未打开"而非参数错误
-    let r = call(
-        &client,
-        "uart_exchange",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "data": "x", "mode": "text", "newline": "crlf", "timeout_ms": 100}),
-    )
-    .await
-    .expect("exchange 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-    assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开"),
-        "newline=crlf 应合法，收到参数错误: {r:?}"
-    );
-
-    // 5. expect 的 data 支持 newline：合法值应报"未打开"而非参数错误
-    let r = call(
-        &client,
-        "uart_expect",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41 42", "data": "x", "mode": "text", "newline": "lf", "timeout_ms": 100}),
-    )
-    .await
-    .expect("expect 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-    assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开"),
-        "expect data 的 newline=lf 应合法，收到参数错误: {r:?}"
-    );
-
-    // 6. 非法 read_mode → 协议级 invalid_params（含新模式的明确文案）
-    let r = call(
-        &client,
-        "uart_read",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "read_mode": "base64", "timeout_ms": 100}),
-    )
-    .await;
-    assert!(r.is_err(), "非法 read_mode 应触发 invalid_params");
-
-    // 7. expect_send 的 reply 支持 newline：合法值应进入端口检查，不能被静默忽略。
-    let r = call(
-        &client,
-        "uart_expect_send",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41", "reply": "x", "reply_mode": "text", "newline": "crlf"}),
-    )
-    .await
-    .expect("expect_send 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-    assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开"),
-        "expect_send newline=crlf 应合法，收到参数错误: {r:?}"
-    );
-
-    // 8. 空 reply 不能靠 newline 绕过非空约束。
-    let r = call(
-        &client,
-        "uart_expect_send",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41", "reply": "", "reply_mode": "text", "newline": "lf"}),
-    )
-    .await;
-    assert!(r.is_err(), "空 reply + newline 仍应触发 invalid_params");
-
-    // 9. expect_send 的 match_scope 同样只接受 buffer/new。
-    let r = call(
-        &client,
-        "uart_expect_send",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41", "reply": "42", "match_scope": "future"}),
-    )
-    .await;
-    assert!(
-        r.is_err(),
-        "非法 expect_send match_scope 应触发 invalid_params"
-    );
-
-    // 10. 所有参数对象都应拒绝未知字段，防止拼错或传给不支持的工具时静默忽略。
-    let r = call(
-        &client,
-        "uart_configure",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "buffer_size": 65536}),
-    )
-    .await
-    .expect("未知字段应返回工具级参数错误");
-    assert!(
-        r.is_error.unwrap_or(false),
-        "configure 不支持的 buffer_size 应触发 invalid_params"
-    );
-
-    let r = call(
-        &client,
-        "uart_expect_send",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "pattern": "41", "reply": "42", "newline_typo": "crlf"}),
-    )
-    .await
-    .expect("未知字段应返回工具级参数错误");
-    assert!(r.is_error.unwrap_or(false), "未知字段应触发 invalid_params");
-
-    client.cancel().await.expect("关闭客户端失败");
-}
-
-/// uart_send_estimate / uart_send_file / uart_send_cancel 的参数校验与错误路径
-/// （不依赖真实串口硬件）。
-#[tokio::test]
-async fn e2e_send_file_params_and_errors() {
-    let client = connect().await.expect("连接 ser2mcp 失败");
-    let tmp = TempFile::new("send", b"hello ser2mcp send file 0123456789");
-
-    // 1. uart_send_estimate 正常路径：返回估算字段
-    let r = call(
-        &client,
-        "uart_send_estimate",
-        json!({"path": tmp.path, "mode": "text", "chunk_size": 64, "baudrate": 115200}),
-    )
-    .await
-    .expect("estimate 调用失败");
-    assert!(!r.is_error.unwrap_or(false), "estimate 应成功: {r:?}");
-    let v = r.structured_content.expect("应有结构化返回");
-    let file_size = tmp.path.metadata().unwrap().len();
-    assert_eq!(v["file_size"], json!(file_size));
-    assert_eq!(v["est_sent_bytes"], json!(file_size));
-    assert_eq!(v["mode"], json!("text"));
-    assert_eq!(v["est_chunks"], json!(file_size.div_ceil(64)));
-    assert!(v["est_time_ms"].as_u64().unwrap() > 0);
-
-    // 2. uart_send_estimate base64 模式：sent 字节应膨胀（含换行）
-    let r = call(
-        &client,
-        "uart_send_estimate",
-        json!({"path": tmp.path, "mode": "base64", "chunk_size": 64}),
-    )
-    .await
-    .expect("estimate 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
-    assert_eq!(v["mode"], json!("base64"));
-    let sent = v["est_sent_bytes"].as_u64().unwrap();
-    assert!(sent > file_size, "base64 应膨胀: {sent} vs {file_size}");
-    assert_eq!(v["est_chunks"], json!(2), "编码片后还应有末尾换行片");
-
-    // 3. uart_send_estimate 文件不存在 → 协议级 invalid_params
-    let r = call(
-        &client,
-        "uart_send_estimate",
-        json!({"path": "Z:\\ser2mcp\\definitely\\missing\\file.bin"}),
-    )
-    .await;
-    assert!(r.is_err(), "文件不存在应触发 invalid_params: {r:?}");
-
-    // 4. uart_send_estimate path 是目录 → 协议级错误
-    let r = call(&client, "uart_send_estimate", json!({"path": "."})).await;
-    assert!(r.is_err(), "目录应触发 invalid_params: {r:?}");
-
-    // 5. uart_send_estimate chunk_size=0 / 非法 mode / baudrate=0 → 协议级错误
-    for args in [
-        json!({"path": tmp.path, "chunk_size": 0}),
-        json!({"path": tmp.path, "mode": "hex"}),
-        json!({"path": tmp.path, "baudrate": 0}),
-    ] {
-        let r = call(&client, "uart_send_estimate", args).await;
-        assert!(r.is_err(), "非法参数应触发 invalid_params: {r:?}");
-    }
-
-    // 6. uart_send_file 未打开端口 + 合法文件 → 工具级错误（"未打开"）
-    let r = call(
-        &client,
-        "uart_send_file",
-        json!({"port": "COM_SER2MCP_NONEXISTENT", "path": tmp.path, "max_duration_ms": 1000}),
-    )
-    .await
-    .expect("send_file 调用失败");
-    assert!(r.is_error.unwrap_or(false), "未打开端口应报错: {r:?}");
-    assert!(
-        structured_error_of(&r)
-            .unwrap_or_default()
-            .contains("未打开")
-    );
-
-    // 7. 先绑定目标连接，再访问文件。未打开的端口不会触发路径探测。
-    for path in [".", "ser2mcp-does-not-exist.dat"] {
-        let result = call(
-            &client,
-            "uart_send_file",
-            json!({"port":"COM_SER2MCP_NONEXISTENT","path":path,"expected_raw_bytes":0}),
-        )
+async fn valid_arguments_reach_the_device_layer() {
+    let client = connect().await.unwrap();
+    let list = call(&client, "uart_list_ports", json!({})).await.unwrap();
+    assert!(list["ports"].is_array());
+    let status = call(&client, "uart_available", json!({"port":CLOSED}))
         .await
         .unwrap();
-        assert!(structured_error_of(&result).unwrap().contains("未打开"));
-        let error = result.structured_content.unwrap();
-        assert_eq!(error["stage"], "prepare");
+    assert_eq!(status["open"], false);
+    assert_eq!(status["pending"], false);
+    let open_error = call(&client, "uart_open", json!({"port":CLOSED}))
+        .await
+        .unwrap_err();
+    assert_ne!(open_error["code"], "invalid_argument");
+    let status = call(&client, "uart_available", json!({"port":CLOSED}))
+        .await
+        .unwrap();
+    assert_eq!(status["open"], false);
+
+    for (tool, mut args) in [
+        (
+            "uart_read",
+            json!({"read_mode":"text-escaped","timeout_ms":100}),
+        ),
+        ("uart_read", json!({"snapshot_id":"stale","offset":0})),
+        ("uart_write", json!({"data":"41"})),
+        ("uart_write", json!({"data":"","newline":"lf"})),
+        ("uart_write", json!({"data":"0x41, 4243;0X44"})),
+        (
+            "uart_exchange",
+            json!({"data":"x","mode":"text","newline":"crlf","timeout_ms":100}),
+        ),
+        (
+            "uart_expect",
+            json!({"pattern":"41 42","data":"x","mode":"text","newline":"lf","timeout_ms":100}),
+        ),
+        (
+            "uart_expect",
+            json!({"pattern":"41 42","match_scope":"new","ignore_ansi":true,"timeout_ms":100}),
+        ),
+        (
+            "uart_expect_send",
+            json!({"pattern":"41","reply":"x","reply_mode":"text","newline":"crlf"}),
+        ),
+        ("uart_configure", json!({"baudrate":115200})),
+        ("uart_clear", json!({})),
+        ("uart_close", json!({})),
+        ("uart_send_cancel", json!({})),
+    ] {
+        args["port"] = json!(CLOSED);
+        let error = call(&client, tool, args).await.unwrap_err();
+        assert_eq!(error["code"], "port_not_open", "{tool}");
+        let stage = match tool {
+            "uart_close" => "close",
+            "uart_send_cancel" => "cancel",
+            _ => "prepare",
+        };
+        assert_eq!(error["stage"], stage, "{tool}");
         assert_eq!(error["written"], 0);
     }
-    // 静态参数仍在请求绑定前校验。
-    for (args, why) in [
-        (
-            json!({"port": "COM_SER2MCP_NONEXISTENT", "path": tmp.path, "chunk_size": 0}),
-            "chunk_size=0",
-        ),
-        (
-            json!({"port": "COM_SER2MCP_NONEXISTENT", "path": tmp.path, "gap_ms": 999999999}),
-            "gap_ms 超上限",
-        ),
-        (
-            json!({"port": "COM_SER2MCP_NONEXISTENT", "path": tmp.path, "mode": "hex"}),
-            "非法 mode",
-        ),
-        (
-            json!({"port": "COM_SER2MCP_NONEXISTENT", "path": tmp.path, "max_duration_ms": 0}),
-            "max_duration_ms=0",
-        ),
-    ] {
-        let r = call(&client, "uart_send_file", args).await;
-        assert!(r.is_err(), "{why} 应触发 invalid_params: {r:?}");
-    }
+    client.cancel().await.unwrap();
+}
 
-    // 8. uart_send_cancel 未打开端口 → 工具级错误
-    let r = call(
-        &client,
-        "uart_send_cancel",
-        json!({"port": "COM_SER2MCP_NONEXISTENT"}),
-    )
-    .await
-    .expect("send_cancel 调用失败");
-    assert!(r.is_error.unwrap_or(false));
-
-    client.cancel().await.expect("关闭客户端失败");
+async fn invalid(
+    client: &rmcp::Peer<rmcp::RoleClient>,
+    tool: &str,
+    args: Value,
+    field: Option<&str>,
+) {
+    let error = call(client, tool, args.clone()).await.unwrap_err();
+    assert_eq!(error["code"], "invalid_argument", "{tool} {args}");
+    assert_eq!(error["stage"], "validate", "{tool} {args}");
+    assert_eq!(error["field"], json!(field), "{tool} {args}");
+    assert_eq!(error["written"], 0);
+    assert_eq!(error["consumed_bytes"], 0);
+    assert!(error["chunks"].is_null() && error["snapshot"].is_null());
 }
 
 #[tokio::test]
-async fn e2e_page_size_and_cursor_validation_precede_side_effects() {
+async fn invalid_arguments_use_one_tool_error_contract_before_io() {
     let client = connect().await.unwrap();
-    for (name, args) in [
+    invalid(
+        &client,
+        "uart_list_ports",
+        json!({"extra":true}),
+        Some("extra"),
+    )
+    .await;
+    invalid(&client, "uart_read", json!({}), Some("port")).await;
+    invalid(&client, "uart_write", json!({"port":CLOSED}), Some("data")).await;
+    invalid(
+        &client,
+        "uart_available",
+        json!({"port":null}),
+        Some("port"),
+    )
+    .await;
+    invalid(&client, "uart_open", json!({"port":123}), Some("port")).await;
+    invalid(
+        &client,
+        "uart_expect_send",
+        json!({"port":CLOSED,"pattern":"41"}),
+        Some("reply"),
+    )
+    .await;
+    for (tool, mut rest, field) in [
+        ("uart_configure", json!({}), None),
+        (
+            "uart_configure",
+            json!({"buffer_size":65536}),
+            Some("buffer_size"),
+        ),
+        (
+            "uart_configure",
+            json!({"read_timeout_ms":300001}),
+            Some("read_timeout_ms"),
+        ),
+        (
+            "uart_open",
+            json!({"buffer_size":16*1024*1024+1}),
+            Some("buffer_size"),
+        ),
+        (
+            "uart_open",
+            json!({"discard_on_open":null}),
+            Some("discard_on_open"),
+        ),
+        ("uart_open", json!({"baudrate":"115200"}), Some("baudrate")),
+        ("uart_open", json!({"parity":"EVEN"}), Some("parity")),
+        (
+            "uart_open",
+            json!({"flow_control":"HARDWARE"}),
+            Some("flow_control"),
+        ),
+        (
+            "uart_read",
+            json!({"read_mode":"base64"}),
+            Some("read_mode"),
+        ),
+        ("uart_read", json!({"read_mode":"TeXt"}), Some("read_mode")),
+        ("uart_read", json!({"read_mode":null}), Some("read_mode")),
+        ("uart_read", json!({"timeout_ms":-1}), Some("timeout_ms")),
+        (
+            "uart_read",
+            json!({"timeout_ms":300001}),
+            Some("timeout_ms"),
+        ),
+        ("uart_read", json!({"idle_ms":300001}), Some("idle_ms")),
+        ("uart_read", json!({"max_bytes":0}), Some("max_bytes")),
+        (
+            "uart_read",
+            json!({"max_bytes":16777217}),
+            Some("max_bytes"),
+        ),
+        ("uart_read", json!({"snapshot_id":"stale"}), Some("offset")),
+        ("uart_read", json!({"offset":0}), Some("snapshot_id")),
+        (
+            "uart_read",
+            json!({"snapshot_id":"   ","offset":0}),
+            Some("snapshot_id"),
+        ),
+        (
+            "uart_read",
+            json!({"snapshot_id":"stale","offset":16777216}),
+            Some("offset"),
+        ),
+        (
+            "uart_read",
+            json!({"snapshot_id":"stale","offset":0,"idle_ms":0}),
+            Some("idle_ms"),
+        ),
+        (
+            "uart_read",
+            json!({"snapshot_id":"stale","offset":0,"max_bytes":1}),
+            Some("max_bytes"),
+        ),
+        (
+            "uart_read",
+            json!({"snapshot_id":"stale","offset":0,"timeout_ms":0}),
+            Some("timeout_ms"),
+        ),
+        ("uart_write", json!({"data":"zz"}), Some("data")),
+        ("uart_write", json!({"data":""}), Some("data")),
+        ("uart_write", json!({"data":"0x1 0x2"}), Some("data")),
+        ("uart_write", json!({"data":"0x"}), Some("data")),
+        (
+            "uart_write",
+            json!({"data":"41","mode":"HEX"}),
+            Some("mode"),
+        ),
+        (
+            "uart_write",
+            json!({"data":"41","mode":"text-escaped"}),
+            Some("mode"),
+        ),
+        (
+            "uart_write",
+            json!({"data":"41","newline":"cr"}),
+            Some("newline"),
+        ),
+        (
+            "uart_exchange",
+            json!({"data":"x","mode":"text","timeout_ms":300001}),
+            Some("timeout_ms"),
+        ),
+        ("uart_expect", json!({"pattern":""}), Some("pattern")),
+        ("uart_expect", json!({"pattern":"zz"}), Some("pattern")),
+        (
+            "uart_expect",
+            json!({"pattern":"41","pattern_mode":"base64"}),
+            Some("pattern_mode"),
+        ),
+        (
+            "uart_expect",
+            json!({"pattern":"41","match_scope":"future"}),
+            Some("match_scope"),
+        ),
+        (
+            "uart_expect",
+            json!({"pattern":"41","timeout_ms":300001}),
+            Some("timeout_ms"),
+        ),
+        (
+            "uart_expect",
+            json!({"pattern":"41","mode":"text"}),
+            Some("mode"),
+        ),
+        (
+            "uart_expect",
+            json!({"pattern":"41","newline":"lf"}),
+            Some("newline"),
+        ),
+        (
+            "uart_expect_send",
+            json!({"pattern":"41","reply":""}),
+            Some("reply"),
+        ),
+        (
+            "uart_expect_send",
+            json!({"pattern":"41","reply":"","reply_mode":"text","newline":"lf"}),
+            Some("reply"),
+        ),
+        (
+            "uart_expect_send",
+            json!({"pattern":"41","reply":"42","match_scope":"future"}),
+            Some("match_scope"),
+        ),
+        (
+            "uart_expect_send",
+            json!({"pattern":"41","reply":"42","newline_typo":"crlf"}),
+            Some("newline_typo"),
+        ),
+        (
+            "uart_send_file",
+            json!({"path":"missing.bin","chunk_size":0}),
+            Some("chunk_size"),
+        ),
+        (
+            "uart_send_file",
+            json!({"path":"missing.bin","gap_ms":60001}),
+            Some("gap_ms"),
+        ),
+        (
+            "uart_send_file",
+            json!({"path":"missing.bin","mode":"hex"}),
+            Some("mode"),
+        ),
+        (
+            "uart_send_file",
+            json!({"path":"missing.bin","max_duration_ms":0}),
+            Some("max_duration_ms"),
+        ),
+    ] {
+        rest["port"] = json!(CLOSED);
+        invalid(&client, tool, rest, field).await;
+    }
+    for (tool, args) in [
         ("uart_read", json!({})),
         ("uart_exchange", json!({"data":"41"})),
         ("uart_expect", json!({"pattern":"41","data":"43"})),
@@ -729,26 +429,94 @@ async fn e2e_page_size_and_cursor_validation_precede_side_effects() {
     ] {
         for size in [0, 1, 1_048_576, 1_048_577] {
             let mut args = args.clone();
-            args["port"] = json!("CLOSED_MOCK");
+            args["port"] = json!(CLOSED);
             args["limit_bytes"] = json!(size);
-            let result = call(&client, name, args).await;
             if (1..=1_048_576).contains(&size) {
                 assert_eq!(
-                    result.unwrap().structured_content.unwrap()["stage"],
-                    "prepare"
+                    call(&client, tool, args).await.unwrap_err()["code"],
+                    "port_not_open"
                 );
             } else {
-                assert!(result.unwrap_err().to_string().contains("limit_bytes"));
+                invalid(&client, tool, args, Some("limit_bytes")).await;
             }
         }
     }
-    for args in [
-        json!({"port":"CLOSED_MOCK","snapshot_id":"stale"}),
-        json!({"port":"CLOSED_MOCK","offset":0}),
-        json!({"port":"CLOSED_MOCK","snapshot_id":"   ","offset":0}),
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn estimates_and_file_errors_distinguish_validation_files_and_ports() {
+    let client = connect().await.unwrap();
+    let tmp = TempFile::new("send", b"hello ser2mcp send file 0123456789");
+    let file_size = tmp.path.metadata().unwrap().len();
+    let raw = call(
+        &client,
+        "uart_send_estimate",
+        json!({"path":tmp.path,"mode":"text","chunk_size":64,"baudrate":115200}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw["file_size"], file_size);
+    assert_eq!(raw["est_sent_bytes"], file_size);
+    assert_eq!(raw["mode"], "text");
+    assert_eq!(raw["est_chunks"], file_size.div_ceil(64));
+    assert!(raw["est_time_ms"].as_u64().unwrap() > 0);
+    let encoded = call(
+        &client,
+        "uart_send_estimate",
+        json!({"path":tmp.path,"mode":"base64","chunk_size":64}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(encoded["mode"], "base64");
+    assert!(encoded["est_sent_bytes"].as_u64().unwrap() > file_size);
+    assert_eq!(encoded["est_chunks"], 2);
+    let missing = tmp.path.with_extension("missing");
+    for path in [missing.as_path(), std::path::Path::new(".")] {
+        let error = call(&client, "uart_send_estimate", json!({"path":path}))
+            .await
+            .unwrap_err();
+        assert_eq!(error["code"], "file_access");
+        assert_eq!(error["stage"], "file_open");
+        assert_eq!(error["written"], 0);
+    }
+    for (key, value) in [
+        ("chunk_size", json!(0)),
+        ("chunk_size", json!(1_048_577)),
+        ("mode", json!("hex")),
+        ("baudrate", json!(49)),
+        ("baudrate", json!(4_000_001)),
     ] {
-        let result = call(&client, "uart_read", args).await;
-        assert!(result.unwrap_err().to_string().contains("snapshot_id"));
+        let mut args = json!({"path": &missing});
+        args[key] = value;
+        invalid(&client, "uart_send_estimate", args, Some(key)).await;
+    }
+    for baud in [50, 4_000_000] {
+        let result = call(
+            &client,
+            "uart_send_estimate",
+            json!({"path":tmp.path,"baudrate":baud}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["baudrate"], baud);
+    }
+    // 绑定关闭的端口应先于文件访问，不泄漏路径是否存在，也不会启动发送。
+    for path in [
+        tmp.path.as_path(),
+        missing.as_path(),
+        std::path::Path::new("."),
+    ] {
+        let error = call(
+            &client,
+            "uart_send_file",
+            json!({"port":CLOSED,"path":path,"expected_raw_bytes":0}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error["code"], "port_not_open");
+        assert_eq!(error["stage"], "prepare");
+        assert_eq!(error["written"], 0);
     }
     client.cancel().await.unwrap();
 }

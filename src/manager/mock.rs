@@ -12,6 +12,7 @@ pub(crate) enum Behavior {
     FlushError,
     Append,
     ClearThenAppend,
+    DiscardError,
 }
 
 struct FakePort {
@@ -21,6 +22,7 @@ struct FakePort {
     behavior: Behavior,
     buf: Arc<RingBuf>,
     status: ReaderStatus,
+    interrupt_after_first_chunk: Option<CancellationToken>,
 }
 
 impl io::Read for FakePort {
@@ -32,6 +34,15 @@ impl io::Read for FakePort {
 impl io::Write for FakePort {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let mut sent = self.sent.lock().unwrap();
+        if !sent.is_empty()
+            && let Some(signal) = &self.interrupt_after_first_chunk
+        {
+            self.status.fail("mock disconnected".into());
+            signal.cancel();
+            let n = data.len().min(2);
+            sent.extend_from_slice(&data[..n]);
+            return Ok(n);
+        }
         let n = match self.behavior {
             Behavior::ShortThenError if !sent.is_empty() => {
                 return Err(io::Error::other("simulated timeout"));
@@ -162,7 +173,14 @@ impl SerialPort for FakePort {
     }
 
     fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> {
-        unreachable!()
+        if self.behavior == Behavior::DiscardError {
+            Err(serialport::Error::new(
+                serialport::ErrorKind::InvalidInput,
+                "mock discard failed",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
@@ -196,10 +214,32 @@ pub(crate) fn attach_named(
     behavior: Behavior,
     capacity: usize,
 ) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
+    attach_inner(m, name, behavior, capacity, CancellationToken::new(), None)
+}
+
+// 第一片正常，第二片返回短写时，同步发布读错并触发客户端令牌或关闭令牌。
+pub(crate) fn attach_with_interruption(
+    m: &SerialManager,
+    client: Option<CancellationToken>,
+) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
+    let interrupt = CancellationToken::new();
+    let signal = client.unwrap_or_else(|| interrupt.clone());
+    attach_inner(m, "mock", Behavior::Normal, 128, interrupt, Some(signal))
+}
+
+fn attach_inner(
+    m: &SerialManager,
+    name: &str,
+    behavior: Behavior,
+    capacity: usize,
+    interrupt: CancellationToken,
+    interrupt_after_first_chunk: Option<CancellationToken>,
+) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
     let buf = RingBuf::new(capacity);
     let sent = Arc::new(Mutex::new(vec![]));
     let status = ReaderStatus::default();
     let fp = FakePort {
+        interrupt_after_first_chunk,
         name: name.into(),
         status: status.clone(),
         trigger: AtomicBool::new(matches!(
@@ -213,6 +253,7 @@ pub(crate) fn attach_named(
     m.ports.lock().unwrap().insert(
         name.into(),
         ActivePort {
+            discard: session::discard_input(&fp, true),
             port: Arc::new(Mutex::new(Box::new(fp))),
             config: PortConfig {
                 buffer_size: capacity,
@@ -225,7 +266,7 @@ pub(crate) fn attach_named(
             delivery: Default::default(),
             send: Arc::new(SendState::new()),
             closing: Arc::new(AtomicUsize::new(0)),
-            interrupt: CancellationToken::new(),
+            interrupt,
         },
     );
     (sent, buf)

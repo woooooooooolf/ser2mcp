@@ -128,19 +128,15 @@ impl Transfer {
         }
     }
 
-    fn fail(&mut self, stage: &'static str, error: impl std::fmt::Display) -> IoError {
+    fn fail(&mut self, mut error: IoError) -> IoError {
         self.reason = EndReason::Error;
-        IoError {
-            error: format!(
-                "{error}（累计驱动已接受 {} 字节，完成 {} 片）",
-                self.accepted_bytes, self.completed_chunks
-            ),
-            stage,
-            written: self.accepted_bytes,
-            consumed_bytes: 0,
-            chunks: Some(self.completed_chunks),
-            snapshot: None,
-        }
+        error.message = format!(
+            "{}（累计驱动已接受 {} 字节，完成 {} 片）",
+            error.message, self.accepted_bytes, self.completed_chunks
+        );
+        error.written = self.accepted_bytes;
+        error.chunks = Some(self.completed_chunks);
+        error
     }
 
     fn cancelled(&self, request: &PortRequest<'_>) -> bool {
@@ -171,8 +167,8 @@ impl Transfer {
         }
         let gap_start = Instant::now();
         loop {
-            if self.cancelled(request) {
-                return Some(EndReason::Cancelled);
+            if let Some(reason) = self.stop_reason(request) {
+                return Some(reason);
             }
             let budget = limit
                 .map(|t| t.saturating_sub(started.elapsed()))
@@ -188,7 +184,7 @@ impl Transfer {
                 return None;
             }
             if request.wait(tokio::time::sleep(wait)).await.is_err() {
-                return Some(EndReason::Cancelled);
+                return self.stop_reason(request);
             }
         }
     }
@@ -210,7 +206,7 @@ impl PortRequest<'_> {
 
     pub(super) async fn send_chunks(
         self,
-        mut chunks: impl Iterator<Item = Result<Vec<u8>, String>>,
+        mut chunks: impl Iterator<Item = Result<Vec<u8>, IoError>>,
         total_bytes: u64,
         gap_ms: u64,
         max_duration_ms: Option<u64>,
@@ -242,11 +238,21 @@ impl PortRequest<'_> {
             let Some(chunk) = chunk else {
                 break EndReason::Completed;
             };
-            let chunk = chunk.map_err(|error| transfer.fail("file_read", error))?;
+            let chunk = chunk.map_err(|error| transfer.fail(error))?;
             if limit.is_some_and(|t| started.elapsed() >= t) {
                 break EndReason::DurationLimit;
             }
-            match write_locked(&port, &chunk, || transfer.stop_reason(&self).is_some()) {
+            match write_locked(&port, &chunk, || {
+                self.ensure_writable()?;
+                if transfer.state.is_cancelled() {
+                    return Err(IoError::new(
+                        ErrorCode::Cancelled,
+                        ErrorStage::Write,
+                        "文件发送已取消",
+                    ));
+                }
+                Ok(())
+            }) {
                 Ok(n) => {
                     transfer.accepted_bytes += n as u64;
                     transfer.completed_chunks += 1;
@@ -254,13 +260,16 @@ impl PortRequest<'_> {
                         .state
                         .update(transfer.accepted_bytes, transfer.completed_chunks);
                 }
-                Err(WriteFailure::Cancelled { accepted }) => {
-                    transfer.accepted_bytes += accepted as u64;
-                    break transfer.stop_reason(&self).unwrap_or(EndReason::Cancelled);
-                }
                 Err(e) => {
-                    transfer.accepted_bytes += e.accepted() as u64;
-                    return Err(transfer.fail(e.stage(), e));
+                    transfer.accepted_bytes += e.written;
+                    match e.code {
+                        ErrorCode::DeviceDisconnected => break EndReason::DeviceError,
+                        ErrorCode::PortClosing | ErrorCode::Cancelled => {
+                            // 通用写入检查先看取消。短写后若同时观察到断线，统一按发送检查点排序。
+                            break transfer.stop_reason(&self).unwrap_or(EndReason::Cancelled);
+                        }
+                        _ => return Err(transfer.fail(e)),
+                    }
                 }
             }
             tokio::select! {
@@ -294,11 +303,11 @@ impl PortRequest<'_> {
 impl SerialManager {
     /// 请求中止当前 `uart_send_file` 传输（无传输时为 no-op）。
     /// 返回调用前的进度快照，供调用方判断是否真的中止了传输。
-    pub fn cancel_send(&self, port_name: &str) -> Result<SendProgress, String> {
+    pub fn cancel_send(&self, port_name: &str) -> Result<SendProgress, IoError> {
         let ports = self.ports.lock().unwrap();
         let active = ports
             .get(port_name)
-            .ok_or_else(|| format!("端口 {port_name} 未打开，请先调用 uart_open"))?;
+            .ok_or_else(|| not_open(port_name).at(ErrorStage::Cancel))?;
         let snap = active.send.snapshot();
         if snap.active {
             active.send.cancel();
@@ -367,6 +376,27 @@ mod tests {
             let progress = m.available("mock").send;
             assert_eq!(progress.last_reason.as_deref(), Some("device_error"));
             assert_eq!((progress.sent_bytes, progress.chunks), (out.sent_bytes, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_during_short_write_takes_priority_over_client_or_close_signal() {
+        for client_cancel in [false, true] {
+            let m = SerialManager::new();
+            let cancel = CancellationToken::new();
+            let (sent, _) =
+                mock::attach_with_interruption(&m, client_cancel.then(|| cancel.clone()));
+            let request = m.request("mock", cancel).unwrap();
+            let chunks = [Ok(b"ONE".to_vec()), Ok(b"ABCDEF".to_vec())].into_iter();
+            let out = request.send_chunks(chunks, 9, 0, None).await.unwrap();
+            assert_eq!(out.reason, "device_error");
+            assert_eq!(out.device_error.as_deref(), Some("mock disconnected"));
+            assert_eq!((out.sent_bytes, out.chunks), (5, 1));
+            assert_eq!(*sent.lock().unwrap(), b"ONEAB");
+            let progress = m.available("mock").send;
+            assert_eq!(progress.last_reason.as_deref(), Some("device_error"));
+            assert_eq!((progress.sent_bytes, progress.chunks), (5, 1));
+            assert!(!progress.active);
         }
     }
 

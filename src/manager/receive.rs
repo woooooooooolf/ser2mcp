@@ -27,7 +27,7 @@ impl ReceiveContext {
         &self,
         request: &PortRequest<'_>,
         duration: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), IoError> {
         request
             .wait(async {
                 tokio::select! {
@@ -41,7 +41,7 @@ impl ReceiveContext {
     }
 
     /// 已收到挂断标志时，给读线程机会完成尾部入环，不延长调用时限。
-    async fn wait_for_tail(request: &PortRequest<'_>, remaining: Duration) -> Result<(), String> {
+    async fn wait_for_tail(request: &PortRequest<'_>, remaining: Duration) -> Result<(), IoError> {
         if request.status.draining() && !remaining.is_zero() {
             let _ = request
                 .wait(tokio::time::timeout(remaining, request.status.failed()))
@@ -108,7 +108,7 @@ impl ReceiveContext {
         &self,
         request: &PortRequest<'_>,
         limits: ReadLimits,
-    ) -> Result<ReadOutcome, String> {
+    ) -> Result<ReadOutcome, IoError> {
         let idle = Duration::from_millis(limits.idle_ms);
         let timeout = Duration::from_millis(limits.timeout_ms);
         let started = Instant::now();
@@ -128,7 +128,13 @@ impl ReceiveContext {
                 match self.port.lock().unwrap().bytes_to_read() {
                     Ok(n) => n == 0,
                     Err(_) if request.status.is_failed() => false,
-                    Err(e) => return Err(format!("查询串口可读字节数失败: {e}")),
+                    Err(e) => {
+                        return Err(IoError::new(
+                            ErrorCode::ReadFailed,
+                            ErrorStage::Read,
+                            format!("查询串口可读字节数失败: {e}"),
+                        ));
+                    }
                 }
             } else {
                 false
@@ -212,25 +218,25 @@ impl ReceiveContext {
                 .unwrap()
                 .undelivered(page)
                 .map(Box::new);
-            e.error = format!(
+            e.message = format!(
                 "已匹配，已消费 {} 字节（overflow_delta={}），回复{}",
-                e.consumed_bytes, page.overflow_delta, e.error
+                e.consumed_bytes, page.overflow_delta, e.message
             );
             e
         };
         request.ensure_writable().map_err(|e| {
             failure(IoError {
-                stage: "reply",
+                stage: ErrorStage::Reply,
                 ..e
             })
         })?;
-        write_locked(&self.port, data, || request.stop_writing()).map_err(|e| {
-            let stage = if matches!(e, WriteFailure::Flush { .. }) {
-                "reply_flush"
+        write_locked(&self.port, data, || request.ensure_writable()).map_err(|e| {
+            let stage = if e.stage == ErrorStage::Flush {
+                ErrorStage::ReplyFlush
             } else {
-                "reply_write"
+                ErrorStage::ReplyWrite
             };
-            failure(IoError { stage, ..e.into() })
+            failure(e.at(stage))
         })
     }
 }
@@ -272,7 +278,11 @@ impl PortRequest<'_> {
             return Ok(io.read_result(&self, page, ReadReason::Page, false));
         }
         let ReadTarget::Next(limits) = target else {
-            return Err(IoError::new("snapshot", "快照已失效".into()));
+            return Err(IoError::new(
+                ErrorCode::InvalidSnapshot,
+                ErrorStage::Snapshot,
+                "快照已失效",
+            ));
         };
         io.read_locked(&self, limits)
             .await
@@ -291,7 +301,7 @@ impl PortRequest<'_> {
         io.delivery.lock().unwrap().require_drained()?;
         let revision_before_write = io.buffer.stats_with_revision().2;
         self.ensure_writable()?;
-        let written = write_locked(&io.port, data, || self.stop_writing())?;
+        let written = write_locked(&io.port, data, || self.ensure_writable())?;
         let outcome = io
             .read_locked(
                 &self,
@@ -338,7 +348,7 @@ impl PortRequest<'_> {
         io.delivery.lock().unwrap().require_drained()?;
         let capacity = io.buffer.capacity();
         if pattern.is_empty() || pattern.len() > capacity.min(MAX_PATTERN_SIZE) {
-            return Err(format!("pattern 长度为 {} 字节，要求非空且不超过 {MAX_PATTERN_SIZE} 字节和当前 buffer_size={capacity} 字节，未发送数据",pattern.len()).into());
+            return Err(IoError::new(ErrorCode::InvalidArgument, ErrorStage::Validate, format!("pattern 长度为 {} 字节，要求非空且不超过 {MAX_PATTERN_SIZE} 字节和当前 buffer_size={capacity} 字节，未发送数据",pattern.len())).with_field("pattern"));
         }
         // 快速响应可能早于 write/flush 返回，水位必须在发送前建立。
         let min_position = match options.match_scope {
@@ -348,7 +358,7 @@ impl PortRequest<'_> {
         let mut written = 0;
         if let Some(data) = send {
             self.ensure_writable()?;
-            written = write_locked(&io.port, data, || self.stop_writing())?;
+            written = write_locked(&io.port, data, || self.ensure_writable())?;
         }
         let source = if reply.is_some() {
             "uart_expect_send"

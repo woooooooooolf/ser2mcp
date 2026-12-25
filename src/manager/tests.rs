@@ -46,12 +46,19 @@ async fn queued_io_never_moves_to_a_reopened_port() {
     let (new, buffer) = attach(&m, Behavior::Normal);
     buffer.push(b"X");
     drop(lock);
-    assert!(write.await.is_err());
-    assert!(configure.await.is_err());
-    assert!(send.await.is_err());
-    assert!(read.await.is_err());
-    assert!(exchange.await.is_err());
-    assert!(expect.await.is_err());
+    for err in [
+        write.await.unwrap_err(),
+        configure.await.unwrap_err(),
+        send.await.unwrap_err(),
+        read.await.unwrap_err(),
+        exchange.await.unwrap_err(),
+        expect.await.unwrap_err(),
+    ] {
+        assert_eq!(
+            (err.code, err.stage),
+            (ErrorCode::SessionChanged, ErrorStage::Prepare)
+        );
+    }
     assert_eq!(buffer.stats().0, 1);
     assert_eq!(m.available("mock").baudrate, Some(DEFAULT_BAUDRATE));
     assert!(old.lock().unwrap().is_empty());
@@ -70,7 +77,11 @@ async fn concurrent_closes_do_not_remove_a_new_session() {
     drop(lock);
     first.await.unwrap();
     let (new, _) = attach(&m, Behavior::Normal);
-    assert!(second.await.is_err());
+    let err = second.await.unwrap_err();
+    assert_eq!(
+        (err.code, err.stage),
+        (ErrorCode::SessionChanged, ErrorStage::Close)
+    );
     request(&m).write(b"ok").await.unwrap();
     assert_eq!(*new.lock().unwrap(), b"ok");
 }
@@ -101,7 +112,13 @@ async fn failed_file_writes_report_accepted_bytes_and_completed_chunks() {
             .send_chunks(std::iter::once(Ok(b"abcd".to_vec())), 4, 0, None)
             .await
             .unwrap_err();
-        assert!(err.error.contains(&format!("{accepted} 字节")), "{err}");
+        let expected = if behavior == Behavior::FlushError {
+            (ErrorCode::FlushFailed, ErrorStage::Flush)
+        } else {
+            (ErrorCode::WriteFailed, ErrorStage::Write)
+        };
+        assert_eq!((err.code, err.stage), expected);
+        assert_eq!((err.written, err.chunks), (accepted, Some(0)));
         let p = m.available("mock").send;
         assert_eq!(p.sent_bytes, accepted);
         assert_eq!(sent.lock().unwrap().len() as u64, accepted);
@@ -148,7 +165,7 @@ async fn reply_failure_discloses_consumption() {
         .expect_send(b"READY", b"Y", expect_options(0))
         .await
         .unwrap_err();
-    assert!(err.error.contains("已消费 5 字节"), "{err}");
+    assert!(err.message.contains("已消费 5 字节"), "{err}");
     assert_eq!(b.take_all().0, b"_tail");
 }
 
@@ -200,7 +217,12 @@ async fn configure_failure_retains_successfully_applied_values() {
         .configure(Some(9600), Some(DataBits::Seven), None, None, None, None)
         .await
         .unwrap_err();
-    assert!(e.error.contains("uart_available"));
+    assert_eq!(
+        (e.code, e.stage),
+        (ErrorCode::ConfigureFailed, ErrorStage::Configure)
+    );
+    assert_eq!(e.field.as_deref(), Some("data_bits"));
+    assert!(e.message.contains("uart_available"));
     let info = m.available("mock");
     assert_eq!(info.baudrate, Some(9600));
     assert_eq!(info.data_bits, Some(8));
@@ -246,9 +268,8 @@ async fn close_rejects_new_io_before_waiting_for_the_global_lock() {
     let error = manager
         .request("mock", CancellationToken::new())
         .err()
-        .unwrap()
-        .error;
-    assert!(error.contains("正在关闭"));
+        .unwrap();
+    assert_eq!(error.code, ErrorCode::PortClosing);
     assert!(
         tokio::time::timeout(Duration::from_secs(1), manager.close("absent"))
             .await
@@ -271,7 +292,7 @@ async fn file_error_after_a_complete_chunk_preserves_totals() {
         .send_chunks(chunks, 4, 0, None)
         .await
         .unwrap_err();
-    assert!(error.error.contains("累计驱动已接受 2 字节，完成 1 片"));
+    assert!(error.message.contains("累计驱动已接受 2 字节，完成 1 片"));
     let progress = manager.available("mock").send;
     assert_eq!((progress.sent_bytes, progress.chunks), (2, 1));
     assert_eq!(*sent.lock().unwrap(), b"ab");
@@ -318,18 +339,22 @@ async fn impossible_pattern_rejected_before_any_write_or_consumption() {
             ignore_ansi,
             ..expect_options(0)
         };
-        assert!(
+        for err in [
             request(&m)
                 .expect(Some(b"GO"), &pattern, options)
                 .await
-                .is_err()
-        );
-        assert!(
+                .unwrap_err(),
             request(&m)
                 .expect_send(&pattern, b"GO", options)
                 .await
-                .is_err()
-        );
+                .unwrap_err(),
+        ] {
+            assert_eq!(
+                (err.code, err.stage),
+                (ErrorCode::InvalidArgument, ErrorStage::Validate)
+            );
+            assert_eq!(err.field.as_deref(), Some("pattern"));
+        }
     }
     assert!(sent.lock().unwrap().is_empty());
     assert_eq!(buf.stats(), (128, 0));
@@ -349,10 +374,11 @@ async fn exchange_read_failure_keeps_write_progress_and_rx() {
     let failure = request(&m).exchange(b"GO", 0, 128, 30).await.unwrap_err();
     assert_eq!(*sent.lock().unwrap(), b"GO");
     assert_eq!(buf.take_all().0, b"OK");
+    assert_eq!(failure.code, ErrorCode::ReadFailed);
     assert!(failure.to_string().contains("2 字节"), "{failure}");
     assert_eq!(
         (failure.stage, failure.written, failure.consumed_bytes),
-        ("read", 2, 0)
+        (ErrorStage::Read, 2, 0)
     );
 }
 
@@ -411,9 +437,9 @@ async fn cancelled_queue_releases_without_lock_or_progress_reset() {
         ] {
             assert_eq!(
                 (err.stage, err.written, err.consumed_bytes),
-                ("prepare", 0, 0)
+                (ErrorStage::Prepare, 0, 0)
             );
-            assert!(err.error.contains("取消"));
+            assert_eq!(err.code, ErrorCode::Cancelled);
         }
     })
     .await
@@ -442,7 +468,10 @@ async fn cancelled_exchange_retains_late_bytes_and_discloses_prior_write() {
     cancel.cancel();
     rx.push(b"OK");
     let err = op.await.unwrap_err();
-    assert_eq!((err.stage, err.written, err.consumed_bytes), ("read", 2, 0));
+    assert_eq!(
+        (err.stage, err.written, err.consumed_bytes),
+        (ErrorStage::Read, 2, 0)
+    );
     assert_eq!(request(&m).read(0, 1, 0).await.unwrap().page.data, b"OK");
     assert_eq!(*sent.lock().unwrap(), b"GO");
 }
@@ -491,8 +520,19 @@ fn cancellation_after_short_write_prevents_the_next_driver_call() {
     let m = SerialManager::new();
     let (sent, _) = attach(&m, Behavior::ShortThenError);
     let handle = m.ports.lock().unwrap()["mock"].port.clone();
-    let error = write_locked(&handle, b"ABCDE", || !sent.lock().unwrap().is_empty()).unwrap_err();
-    assert!(matches!(error, WriteFailure::Cancelled { accepted: 2 }));
+    let token = CancellationToken::new();
+    let req = m.request("mock", token.clone()).unwrap();
+    let error = write_locked(&handle, b"ABCDE", || {
+        if !sent.lock().unwrap().is_empty() {
+            token.cancel();
+        }
+        req.ensure_writable()
+    })
+    .unwrap_err();
+    assert_eq!(
+        (error.code, error.stage, error.written),
+        (ErrorCode::Cancelled, ErrorStage::Write, 2)
+    );
     assert_eq!(*sent.lock().unwrap(), b"AB");
 }
 
@@ -524,7 +564,10 @@ async fn file_change_returns_failed_transfer_with_real_progress() {
             let err = sending.await.unwrap_err();
             std::fs::remove_file(path).unwrap();
             let progress = m.available("mock").send;
-            assert_eq!(err.stage, "file_read");
+            assert_eq!(
+                (err.stage, err.code),
+                (ErrorStage::FileRead, ErrorCode::FileChanged)
+            );
             assert_eq!(progress.last_reason.as_deref(), Some("error"));
             assert!(!progress.active);
             assert_eq!(err.written, progress.sent_bytes);
@@ -561,7 +604,148 @@ async fn changed_file_while_queued_never_submits_first_chunk() {
     std::fs::remove_file(path).unwrap();
     assert_eq!(
         (error.stage, error.written, error.chunks),
-        ("file_read", 0, Some(0))
+        (ErrorStage::FileRead, 0, Some(0))
     );
     assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disconnect_after_short_write_preserves_reason_and_count() {
+    let m = SerialManager::new();
+    let (sent, _) = attach(&m, Behavior::ShortThenDisconnect);
+    let error = request(&m).write(b"ABCD").await.unwrap_err();
+    assert_eq!(
+        (error.code, error.stage, error.written),
+        (ErrorCode::DeviceDisconnected, ErrorStage::Write, 2)
+    );
+    assert_eq!(*sent.lock().unwrap(), b"AB");
+}
+
+#[tokio::test]
+async fn file_read_error_is_distinct_from_length_change() {
+    use crate::sendfile::{ChunkIter, SendMode};
+    let path = std::env::temp_dir().join(format!("ser2mcp-write-only-{}", std::process::id()));
+    let file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(4).unwrap();
+    let m = SerialManager::new();
+    let (sent, _) = attach(&m, Behavior::Normal);
+    let chunks = ChunkIter::new(file, SendMode::Text, 4, 4);
+    let err = request(&m).send_file(chunks, 0, None).await.unwrap_err();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        (err.code, err.stage),
+        (ErrorCode::FileReadFailed, ErrorStage::FileRead)
+    );
+    assert_eq!((err.written, err.chunks), (0, Some(0)));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn serialized_error_is_closed_and_nullable_fields_are_required() {
+    use serde_json::json;
+    let error = IoError::new(ErrorCode::PortNotOpen, ErrorStage::Prepare, "missing");
+    let mut value = json!(error);
+    assert_eq!(
+        value,
+        json!({
+            "code":"port_not_open", "stage":"prepare", "message":"missing", "field":null,
+            "written":0, "consumed_bytes":0, "chunks":null, "snapshot":null
+        })
+    );
+    let schema = schemars::generate::SchemaSettings::default()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<IoError>();
+    let validator = jsonschema::validator_for(&json!(schema)).unwrap();
+    assert!(validator.is_valid(&value));
+    value["extra"] = json!(1);
+    assert!(!validator.is_valid(&value));
+    value.as_object_mut().unwrap().remove("extra");
+    value.as_object_mut().unwrap().remove("field");
+    assert!(!validator.is_valid(&value));
+}
+
+#[test]
+fn available_schema_accepts_closed_state_and_only_known_labels() {
+    use serde_json::json;
+    let m = SerialManager::new();
+    let schema = schemars::generate::SchemaSettings::default()
+        .for_serialize()
+        .into_generator()
+        .into_root_schema_for::<AvailableInfo>();
+    let validator = jsonschema::validator_for(&json!(schema)).unwrap();
+    assert!(validator.is_valid(&json!(m.available("mock"))));
+    attach(&m, Behavior::Normal);
+    let value = json!(m.available("mock"));
+    assert!(validator.is_valid(&value));
+    for (name, min, max) in [
+        ("baudrate", 50, 4_000_000),
+        ("data_bits", 5, 8),
+        ("stop_bits", 1, 2),
+        ("read_timeout_ms", 0, MAX_READ_TIMEOUT_MS as i64),
+        ("buffer_size", 1, MAX_BUFFER_SIZE as i64),
+    ] {
+        let mut sample = value.clone();
+        for (n, valid) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+            sample[name] = json!(n);
+            assert_eq!(validator.is_valid(&sample), valid, "{name}={n}");
+        }
+    }
+    for property in ["/parity", "/flow_control", "/send/last_reason"] {
+        let mut invalid = value.clone();
+        *invalid.pointer_mut(property).unwrap() = json!("unsupported");
+        assert!(!validator.is_valid(&invalid));
+    }
+}
+
+#[tokio::test]
+async fn configure_captures_the_updated_session_before_reopen() {
+    let m = SerialManager::new();
+    let (_, rx) = attach(&m, Behavior::Normal);
+    rx.push(b"OLD");
+    let state = request(&m)
+        .configure_patch(PortConfigPatch {
+            baudrate: Some(9600),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    m.close("mock").await.unwrap();
+    attach(&m, Behavior::Normal);
+    assert!(state.open);
+    assert_eq!(state.port.as_deref(), Some("mock"));
+    assert_eq!((state.baudrate, state.buffered_bytes), (Some(9600), 3));
+    let reopened = m.available("mock");
+    assert_eq!(
+        (reopened.baudrate, reopened.buffered_bytes),
+        (Some(DEFAULT_BAUDRATE), 0)
+    );
+}
+
+#[tokio::test]
+async fn optional_discard_failure_remains_visible_only_in_its_own_session() {
+    let manager = SerialManager::new();
+    let closed = manager.available("mock");
+    assert_eq!((closed.input_discarded, closed.discard_error), (None, None));
+    attach(&manager, Behavior::DiscardError);
+    let failed = manager.available("mock");
+    assert!(failed.open);
+    assert_eq!(failed.input_discarded, Some(false));
+    assert!(
+        failed
+            .discard_error
+            .unwrap()
+            .contains("mock discard failed")
+    );
+    let port = manager.ports.lock().unwrap()["mock"].port.clone();
+    assert!(session::discard_input(port.lock().unwrap().as_ref(), false).is_none());
+    drop(port);
+    manager.close("mock").await.unwrap();
+    attach(&manager, Behavior::Normal);
+    let ok = manager.available("mock");
+    assert_eq!((ok.input_discarded, ok.discard_error), (Some(true), None));
 }

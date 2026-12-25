@@ -17,8 +17,7 @@ use std::{
 };
 
 use rmcp::{
-    ClientHandler, RmcpError, ServiceExt,
-    model::{CallToolRequestParams, CallToolResult},
+    ClientHandler, RmcpError, ServiceExt, model::CallToolRequestParams,
     transport::TokioChildProcess,
 };
 use serde_json::{Value, json};
@@ -66,13 +65,35 @@ async fn call(
     client: &rmcp::service::RunningService<rmcp::RoleClient, TestClient>,
     name: &str,
     args: Value,
-) -> Result<CallToolResult, rmcp::service::ServiceError> {
-    client
+) -> anyhow::Result<Value> {
+    let reply = client
         .call_tool(
-            CallToolRequestParams::new(name.to_string())
+            CallToolRequestParams::new(name.to_owned())
                 .with_arguments(args.as_object().expect("args 必须是对象").clone()),
         )
-        .await
+        .await?;
+    let mut envelope = reply
+        .structured_content
+        .ok_or_else(|| anyhow::anyhow!("{name} 缺少 structuredContent"))?;
+    let ok = envelope["ok"]
+        .as_bool()
+        .ok_or_else(|| anyhow::anyhow!("{name} 缺少 ok，请使用与探针匹配的 ser2mcp 构建"))?;
+    anyhow::ensure!(
+        reply.is_error == Some(!ok),
+        "{name} 的 ok 与 isError 不一致"
+    );
+    if !ok {
+        let error = &envelope["error"];
+        anyhow::bail!(
+            "{name} {} / {}: {} (written={})",
+            error["code"],
+            error["stage"],
+            error["message"],
+            error["written"]
+        );
+    }
+    anyhow::ensure!(envelope["result"].is_object(), "{name} 缺少业务结果");
+    Ok(envelope["result"].take())
 }
 
 fn stats(label: &str, samples: &[f64]) {
@@ -140,11 +161,7 @@ async fn exchange_once(
     .await
     .map_err(|e| format!("call_tool 失败: {e:?}"))?;
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-    if r.is_error.unwrap_or(false) {
-        return Err(format!("工具返回错误: {r:?}"));
-    }
-    let v = r.structured_content.ok_or("工具缺少结构化结果")?;
-    Ok((elapsed, v))
+    Ok((elapsed, r))
 }
 
 // 由 shell 拼出本轮独有的完整标记，避免命令回显或上一轮的响应被计入。
@@ -284,9 +301,7 @@ async fn main() {
         "uart_list_ports: {:.1}ms",
         t0.elapsed().as_secs_f64() * 1000.0
     );
-    if let Some(v) = &r.structured_content {
-        println!("  ports: {v}");
-    }
+    println!("  ports: {}", r["ports"]);
 
     // 2. 打开串口
     let t0 = Instant::now();
@@ -300,19 +315,16 @@ async fn main() {
             "discard_on_open": true,
         }),
     )
-    .await
-    .expect("uart_open 失败");
-    println!(
-        "uart_open: {:.1}ms, is_error={}",
-        t0.elapsed().as_secs_f64() * 1000.0,
-        r.is_error.unwrap_or(false)
-    );
-    if let Some(v) = &r.structured_content {
-        println!("  {v}");
-    }
-    if r.is_error.unwrap_or(false) {
-        eprintln!("打开串口失败，中止。");
-        return;
+    .await;
+    match r {
+        Ok(v) => println!(
+            "uart_open: {:.1}ms, {v}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        ),
+        Err(e) => {
+            eprintln!("打开串口失败: {e}");
+            return;
+        }
     }
 
     // 3. 状态查询（无串口等待，近似 MCP 协议净开销）
@@ -320,13 +332,10 @@ async fn main() {
     for i in 0..iters {
         let t0 = Instant::now();
         match call(&client, "uart_available", json!({"port": port})).await {
-            Ok(r) if !r.is_error.unwrap_or(false) => {
+            Ok(r) => {
                 avail.push(t0.elapsed().as_secs_f64() * 1000.0);
                 if avail.len() == 1 {
-                    println!(
-                        "  uart_available: {}",
-                        r.structured_content.unwrap_or_default()
-                    );
+                    println!("  uart_available: {}", r);
                 }
             }
             other => eprintln!("  [{i:>2}] uart_available 失败 {other:?}"),
@@ -372,10 +381,10 @@ async fn main() {
     .await
     .expect("uart_read 失败");
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("uart_read (排空上一条命令): {elapsed:.1}ms, {r:?}");
-    if let Some(v) = &r.structured_content {
-        println!("  data={}", short_text(v, 120));
-    }
+    println!(
+        "uart_read (排空上一条命令): {elapsed:.1}ms, data={}",
+        short_text(&r, 120)
+    );
 
     // 7. 关闭
     let t0 = Instant::now();
@@ -415,11 +424,8 @@ async fn bench_mode(args: &[String]) {
     if let Some(v) = read_timeout_ms {
         open_args["read_timeout_ms"] = json!(v);
     }
-    let r = call(&client, "uart_open", open_args)
-        .await
-        .expect("uart_open 失败");
-    if r.is_error.unwrap_or(false) {
-        eprintln!("打开串口失败: {r:?}");
+    if let Err(e) = call(&client, "uart_open", open_args).await {
+        eprintln!("打开串口失败: {e}");
         return;
     }
 
@@ -444,20 +450,14 @@ async fn bench_write_mode(args: &[String]) {
 
     println!("=== benchw: 端口={port} iters={iters}（仅 uart_write，不含 idle 等待）===");
     let client = connect().await.expect("连接 ser2mcp 失败");
-    let r = call(
+    if let Err(e) = call(
         &client,
         "uart_open",
-        json!({
-            "port": port,
-            "baudrate": 115200,
-            "buffer_size": 1048576,
-            "discard_on_open": true,
-        }),
+        json!({"port":port, "baudrate":115200, "buffer_size":1048576, "discard_on_open":true}),
     )
     .await
-    .expect("uart_open 失败");
-    if r.is_error.unwrap_or(false) {
-        eprintln!("打开串口失败: {r:?}");
+    {
+        eprintln!("打开串口失败: {e}");
         return;
     }
 
@@ -473,12 +473,7 @@ async fn bench_write_mode(args: &[String]) {
         .await;
         let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
         match result {
-            Ok(r)
-                if !r.is_error.unwrap_or(false)
-                    && r.structured_content
-                        .as_ref()
-                        .is_some_and(|v| v["written"] == command.len()) =>
-            {
+            Ok(r) if r["written"] == command.len() => {
                 samples.push(elapsed);
                 println!("  [{i:>2}] {elapsed:8.1}ms  written={}", command.len());
             }

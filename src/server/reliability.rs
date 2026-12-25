@@ -1,7 +1,9 @@
 //! 经过真实工具分发及请求取消路径，仅把串口驱动换为内存实现。
+use super::delivery_tests::{call, connect};
 use super::*;
 use crate::manager::mock::{Behavior, attach, wait_for_requests};
 use rmcp::ServiceExt;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -90,16 +92,15 @@ async fn exercise_cancellation() {
     });
     send(&mut io, read).await;
     assert_eq!(
-        response(&mut io, 5).await["structuredContent"]["data"],
+        response(&mut io, 5).await["structuredContent"]["result"]["data"],
         "READY"
     );
     drop(io);
     service.await.unwrap();
 }
 
-fn file_args(expected: Option<u64>) -> SendFileArgs {
-    serde_json::from_value(json!({"port":"mock","path":"Cargo.toml","expected_raw_bytes":expected}))
-        .unwrap()
+fn file_args() -> SendFileArgs {
+    serde_json::from_value(json!({"port":"mock","path":"Cargo.toml"})).unwrap()
 }
 
 #[tokio::test]
@@ -110,19 +111,13 @@ async fn close_and_reopen_during_preparation_cannot_redirect_a_file() {
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let send = tokio::spawn(async move {
-        let options = FileOptions::parse(None, None, None).unwrap();
         sender
-            .send_from_file(
-                file_args(None),
-                &options,
-                CancellationToken::new(),
-                move |path| {
-                    let file = open_send_file(path)?;
-                    ready_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Ok(file)
-                },
-            )
+            .send_from_file(file_args(), CancellationToken::new(), move |path| {
+                let file = open_send_file(path)?;
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(file)
+            })
             .await
     });
     tokio::time::timeout(Duration::from_secs(5), ready_rx)
@@ -134,7 +129,7 @@ async fn close_and_reopen_during_preparation_cannot_redirect_a_file() {
     let (new, _) = attach(&server.manager, Behavior::Normal);
     release_tx.send(()).unwrap();
     let error = send.await.unwrap().unwrap_err();
-    assert_eq!((error.stage, error.written), ("prepare", 0));
+    assert_eq!((error.stage, error.written), (ErrorStage::Prepare, 0));
     assert!(old.lock().unwrap().is_empty());
     assert!(new.lock().unwrap().is_empty());
     assert!(server.manager.available("mock").send.last_reason.is_none());
@@ -146,75 +141,68 @@ async fn send_verifies_raw_length_before_transfer_for_both_modes() {
     for mode in ["text", "base64"] {
         let server = Ser2Mcp::new();
         let (sent, _) = attach(&server.manager, Behavior::Normal);
-        let mut args = file_args(Some(size + 1));
-        args.mode = Some(mode.into());
-        let r = server
-            .uart_send_file(Parameters(args), CancellationToken::new())
-            .await
-            .unwrap();
+        let (client, service) = connect(server.clone()).await;
+        let mut args =
+            json!({"port":"mock","path":"Cargo.toml","mode":mode,"expected_raw_bytes":size+1});
+        let r = call(&client, "uart_send_file", args.clone()).await;
         assert_eq!(r.is_error, Some(true));
-        let error = r.structured_content.unwrap();
-        assert_eq!(error["stage"], "prepare");
-        assert_eq!(error["written"], 0);
-        assert!(
-            error["error"]
-                .as_str()
-                .unwrap()
-                .contains("expected_raw_bytes")
-        );
+        let err = r.structured_content.unwrap();
+        assert_eq!(err["error"]["code"], "file_changed");
+        assert_eq!(err["error"]["field"], "expected_raw_bytes");
+        assert_eq!(err["error"]["written"], 0);
         assert!(sent.lock().unwrap().is_empty());
         assert!(server.manager.available("mock").send.last_reason.is_none());
-        let mut args = file_args(Some(size));
-        args.mode = Some(mode.into());
-        let r = server
-            .uart_send_file(Parameters(args), CancellationToken::new())
-            .await
-            .unwrap();
-        let out = r.structured_content.unwrap();
+        args["expected_raw_bytes"] = json!(size);
+        let r = call(&client, "uart_send_file", args).await;
+        let out = &r.structured_content.unwrap()["result"];
         assert_eq!(out["reason"], "completed");
         assert_eq!(out["raw_bytes"], size);
         assert_eq!(out["sent_bytes"], sent.lock().unwrap().len());
         if mode == "base64" {
             assert!(out["sent_bytes"].as_u64().unwrap() > size);
         }
+        client.cancel().await.unwrap();
+        service.await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn exchange_and_reply_errors_report_progress_to_tools() {
     let server = Ser2Mcp::new();
+    let (client, service) = connect(server.clone()).await;
     let (sent, rx) = attach(&server.manager, Behavior::QueryError);
-    let args = serde_json::from_value(json!({"port":"mock","data":"GO","mode":"text","idle_ms":0}))
-        .unwrap();
-    let r = server
-        .uart_exchange(Parameters(args), CancellationToken::new())
-        .await
-        .unwrap();
+    let r = call(
+        &client,
+        "uart_exchange",
+        json!({"port":"mock","data":"GO","mode":"text","idle_ms":0}),
+    )
+    .await;
     assert_eq!(r.is_error, Some(true));
-    let err = r.structured_content.unwrap();
+    let err = &r.structured_content.unwrap()["error"];
+    assert_eq!(err["code"], "read_failed");
     assert_eq!(err["stage"], "read");
     assert_eq!(err["written"], 2);
     assert_eq!(err["consumed_bytes"], 0);
     assert_eq!(*sent.lock().unwrap(), b"GO");
     assert_eq!(rx.take_all().0, b"OK");
-
     let (_, rx) = attach(&server.manager, Behavior::FlushError);
     rx.push(b"READYtail");
-    let args = serde_json::from_value(
+    let r = call(
+        &client,
+        "uart_expect_send",
         json!({"port":"mock","pattern":"READY","pattern_mode":"text",
         "reply":"YES","reply_mode":"text","timeout_ms":0}),
     )
-    .unwrap();
-    let r = server
-        .uart_expect_send(Parameters(args), CancellationToken::new())
-        .await
-        .unwrap();
+    .await;
     assert_eq!(r.is_error, Some(true));
-    let err = r.structured_content.unwrap();
+    let err = &r.structured_content.unwrap()["error"];
+    assert_eq!(err["code"], "flush_failed");
     assert_eq!(err["stage"], "reply_flush");
     assert_eq!(err["written"], 3);
     assert_eq!(err["consumed_bytes"], 5);
     assert_eq!(rx.take_all().0, b"tail");
+    client.cancel().await.unwrap();
+    service.await.unwrap();
 }
 
 #[tokio::test]
@@ -228,9 +216,8 @@ async fn cancellation_during_file_preparation_does_not_wait_for_disk() {
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
     let sender = server.clone();
     let send = tokio::spawn(async move {
-        let options = FileOptions::parse(None, None, None).unwrap();
         sender
-            .send_from_file(file_args(None), &options, token, move |path| {
+            .send_from_file(file_args(), token, move |path| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 let source = open_send_file(path);
@@ -249,7 +236,7 @@ async fn cancellation_during_file_preparation_does_not_wait_for_disk() {
         .unwrap()
         .unwrap()
         .unwrap_err();
-    assert_eq!((err.stage, err.written), ("prepare", 0));
+    assert_eq!((err.stage, err.written), (ErrorStage::Prepare, 0));
     release_tx.send(()).unwrap();
     finished_rx.await.unwrap();
     assert!(sent.lock().unwrap().is_empty());

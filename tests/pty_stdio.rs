@@ -33,7 +33,19 @@ async fn exchange_then_hang_up() {
     )
     .await
     .unwrap();
-    assert_ne!(opened.is_error, Some(true), "应能打开本次创建的 PTY 从端");
+    assert_eq!(opened["open"], true);
+    assert_eq!(opened["input_discarded"], true);
+    assert!(opened["discard_error"].is_null());
+    let current = common::call(
+        &client,
+        "uart_configure",
+        json!({"port":name,"read_timeout_ms":250}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(current["read_timeout_ms"], 250);
+    assert_eq!(current["buffer_size"], 4 * PAGE);
+    assert_eq!(current["input_discarded"], true);
 
     let expected: Arc<[u8]> = (0..TOTAL)
         .map(|i| ((i % 251) ^ (i / PAGE)) as u8)
@@ -55,8 +67,6 @@ async fn exchange_then_hang_up() {
             loop {
                 let status = common::call(&client, "uart_available", json!({"port": name}))
                     .await
-                    .unwrap()
-                    .structured_content
                     .unwrap();
                 assert_eq!(status["overflow_total"], 0);
                 assert!(status["read_error"].is_null());
@@ -79,13 +89,7 @@ async fn exchange_then_hang_up() {
         }),
     );
     let (response, ()) = tokio::join!(exchange, device);
-    let response = response.unwrap();
-    assert_ne!(
-        response.is_error,
-        Some(true),
-        "已发送 GO 的 exchange 应返回断线尾数据"
-    );
-    let mut page = response.structured_content.unwrap();
+    let mut page = response.expect("已发送 GO 的 exchange 应返回断线尾数据");
     assert_eq!(page["reason"], "device_error");
     assert!(
         page["read_error"]
@@ -108,8 +112,7 @@ async fn exchange_then_hang_up() {
             )
             .await
             .unwrap();
-            assert_ne!(next.is_error, Some(true), "断线后应能续取 offset={offset}");
-            page = next.structured_content.unwrap();
+            page = next;
         }
         assert_eq!(page["offset"], offset);
         assert_eq!(page["bytes"], PAGE);
@@ -127,20 +130,19 @@ async fn exchange_then_hang_up() {
     }
 
     let file = common::TempFile::new("disconnected-pty", b"must not be sent");
-    let failed = common::call(
+    let error = common::call(
         &client,
         "uart_send_file",
         json!({"port": name, "path": file.path}),
     )
     .await
-    .unwrap();
-    assert_eq!(failed.is_error, Some(true));
-    let error = failed.structured_content.unwrap();
-    assert_eq!(error["stage"], "device_error");
+    .expect_err("挂断后不能开始新文件传输");
+    assert_eq!(error["code"], "device_disconnected");
+    assert_eq!(error["stage"], "prepare");
     assert_eq!(error["written"], 0);
     let closed = common::call(&client, "uart_close", json!({"port": name}))
         .await
         .unwrap();
-    assert_eq!(closed.structured_content.unwrap()["closed"], true);
+    assert_eq!(closed["closed"], true);
     client.cancel().await.unwrap();
 }

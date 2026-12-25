@@ -1,4 +1,6 @@
 //! 用真实 rmcp 双端和默认 JSON 行编解码器验证分页，只替换串口驱动。
+#[path = "../../tests/common/schema.rs"]
+mod schema;
 use super::Ser2Mcp;
 use crate::manager::mock::{Behavior, attach_with_capacity};
 use rmcp::{
@@ -13,7 +15,7 @@ use tokio::task::JoinHandle;
 const MIB: usize = 1024 * 1024;
 const DEFAULT_PAGE: usize = 8192;
 
-async fn connect(server: Ser2Mcp) -> (RunningService<RoleClient, ()>, JoinHandle<()>) {
+pub(super) async fn connect(server: Ser2Mcp) -> (RunningService<RoleClient, ()>, JoinHandle<()>) {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let service = tokio::spawn(async move {
         server
@@ -25,10 +27,11 @@ async fn connect(server: Ser2Mcp) -> (RunningService<RoleClient, ()>, JoinHandle
             .unwrap();
     });
     let client = ().serve(client_io).await.unwrap();
+    schema::init(client.list_tools(Default::default()).await.unwrap().tools);
     (client, service)
 }
 
-async fn call(client: &Peer<RoleClient>, name: &str, args: Value) -> CallToolResult {
+pub(super) async fn call(client: &Peer<RoleClient>, name: &str, args: Value) -> CallToolResult {
     let params = CallToolRequestParams::new(name.to_owned())
         .with_arguments(args.as_object().unwrap().clone());
     // 超大的输入行/响应行会被默认 codec 丢弃。限制等待时间，使回归不会挂住 CI。
@@ -37,14 +40,19 @@ async fn call(client: &Peer<RoleClient>, name: &str, args: Value) -> CallToolRes
         .expect("MCP 工具响应超时，检查 JSON 行长")
         .expect("调用工具失败");
     match response {
-        CallToolResponse::Complete(result) => result,
+        CallToolResponse::Complete(result) => {
+            schema::verify(name, &args, &result);
+            result
+        }
         _ => panic!("预期工具返回完整结果"),
     }
 }
 
 fn success(result: CallToolResult) -> Value {
     assert_ne!(result.is_error, Some(true), "工具调用失败");
-    result.structured_content.expect("工具应返回结构化数据")
+    let mut body = result.structured_content.expect("工具应返回结构化数据");
+    assert_eq!(body["ok"], true);
+    body["result"].take()
 }
 
 #[tokio::test]
@@ -135,7 +143,7 @@ async fn maximum_escaped_pages_fit_the_default_client_with_both_json_copies() {
         .await;
         assert_ne!(result.is_error, Some(true));
         // 实际客户端已经解开整条消息。再核对两份 data 俱在，不能用去掉副本绕过测试。
-        let structured = result.structured_content.as_ref().unwrap();
+        let structured = &result.structured_content.as_ref().unwrap()["result"];
         assert_eq!(structured["bytes"], MIB);
         assert_eq!(structured["mode"], "text-escaped");
         let data = structured["data"].as_str().unwrap();
@@ -148,7 +156,7 @@ async fn maximum_escaped_pages_fit_the_default_client_with_both_json_copies() {
         let legacy: Value =
             serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
         assert!(
-            legacy["data"].as_str() == Some(data),
+            legacy["result"]["data"].as_str() == Some(data),
             "文本与结构化副本应交付同一页"
         );
     }
@@ -200,7 +208,7 @@ async fn long_expect_send_replies_once_with_bounded_pattern_echo_and_pages() {
     .await;
     assert_eq!(blocked.is_error, Some(true));
     assert_eq!(
-        blocked.structured_content.unwrap()["stage"],
+        blocked.structured_content.unwrap()["error"]["code"],
         "snapshot_pending"
     );
     for expected_size in [DEFAULT_PAGE, 9] {
@@ -327,7 +335,10 @@ async fn unicode_pattern_preview_truncates_only_at_char_boundary() {
     )
     .await;
     assert_eq!(stale.is_error, Some(true));
-    assert_eq!(stale.structured_content.unwrap()["stage"], "snapshot");
+    assert_eq!(
+        stale.structured_content.unwrap()["error"]["code"],
+        "invalid_snapshot"
+    );
     client.cancel().await.unwrap();
     service.await.unwrap();
 }

@@ -11,49 +11,62 @@ pub(crate) struct PortConfigPatch {
     pub read_timeout_ms: Option<u64>,
 }
 
-impl PortConfigPatch {
-    pub(crate) fn into_config(self, buffer_size: usize) -> PortConfig {
-        let defaults = PortConfig::default();
-        PortConfig {
-            baudrate: self.baudrate.unwrap_or(defaults.baudrate),
-            data_bits: self.data_bits.unwrap_or(defaults.data_bits),
-            parity: self.parity.unwrap_or(defaults.parity),
-            stop_bits: self.stop_bits.unwrap_or(defaults.stop_bits),
-            flow_control: self.flow_control.unwrap_or(defaults.flow_control),
-            read_timeout_ms: self.read_timeout_ms.unwrap_or(defaults.read_timeout_ms),
-            buffer_size,
-        }
-    }
+fn configure_error(field: &str, message: String) -> IoError {
+    IoError::new(
+        ErrorCode::ConfigureFailed,
+        ErrorStage::Configure,
+        format!("{message}，配置可能已部分生效，请用 uart_available 核对"),
+    )
+    .with_field(field)
+}
 
-    fn apply(self, port: &mut dyn SerialPort, config: &mut PortConfig) -> Result<(), String> {
+// 清除输入是打开后的附加请求。驱动不支持时仍允许连接，但应显式披露旧输入的风险。
+pub(super) fn discard_input(port: &dyn SerialPort, requested: bool) -> Option<Result<(), String>> {
+    requested.then(|| {
+        port.clear(serialport::ClearBuffer::Input)
+            .map_err(|e| e.to_string())
+    })
+}
+
+fn already_open(name: &str) -> IoError {
+    IoError::new(
+        ErrorCode::PortAlreadyOpen,
+        ErrorStage::Open,
+        format!("端口 {name} 已打开，请先调用 uart_close"),
+    )
+    .with_field("port")
+}
+
+impl PortConfigPatch {
+    fn apply(self, port: &mut dyn SerialPort, config: &mut PortConfig) -> Result<(), IoError> {
         if let Some(v) = self.baudrate {
             port.set_baud_rate(v)
-                .map_err(|e| format!("设置波特率失败: {e}"))?;
+                .map_err(|e| configure_error("baudrate", format!("设置波特率失败: {e}")))?;
             config.baudrate = v;
         }
         if let Some(v) = self.data_bits {
             port.set_data_bits(v)
-                .map_err(|e| format!("设置数据位失败: {e}"))?;
+                .map_err(|e| configure_error("data_bits", format!("设置数据位失败: {e}")))?;
             config.data_bits = v;
         }
         if let Some(v) = self.parity {
             port.set_parity(v)
-                .map_err(|e| format!("设置校验位失败: {e}"))?;
+                .map_err(|e| configure_error("parity", format!("设置校验位失败: {e}")))?;
             config.parity = v;
         }
         if let Some(v) = self.stop_bits {
             port.set_stop_bits(v)
-                .map_err(|e| format!("设置停止位失败: {e}"))?;
+                .map_err(|e| configure_error("stop_bits", format!("设置停止位失败: {e}")))?;
             config.stop_bits = v;
         }
         if let Some(v) = self.flow_control {
             port.set_flow_control(v)
-                .map_err(|e| format!("设置流控失败: {e}"))?;
+                .map_err(|e| configure_error("flow_control", format!("设置流控失败: {e}")))?;
             config.flow_control = v;
         }
         if let Some(v) = self.read_timeout_ms {
             port.set_timeout(Duration::from_millis(v))
-                .map_err(|e| format!("设置读超时失败: {e}"))?;
+                .map_err(|e| configure_error("read_timeout_ms", format!("设置读超时失败: {e}")))?;
             config.read_timeout_ms = v;
         }
 
@@ -83,7 +96,7 @@ impl SerialManager {
         read_timeout_ms: u64,
         buffer_size: usize,
         discard_on_open: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), IoError> {
         self.open_configured(
             port_name,
             PortConfig {
@@ -97,6 +110,7 @@ impl SerialManager {
             },
             discard_on_open,
         )
+        .map(drop)
     }
 
     pub(crate) fn open_configured(
@@ -104,10 +118,10 @@ impl SerialManager {
         port_name: &str,
         config: PortConfig,
         discard_on_open: bool,
-    ) -> Result<(), String> {
+    ) -> Result<AvailableInfo, IoError> {
         // 同一端口重复打开会报错，避免误覆盖其它会话。
         if self.ports.lock().unwrap().contains_key(port_name) {
-            return Err(format!("端口 {port_name} 已打开，请先调用 uart_close"));
+            return Err(already_open(port_name));
         }
 
         let builder = serialport::new(port_name, config.baudrate);
@@ -120,43 +134,55 @@ impl SerialManager {
             .flow_control(config.flow_control)
             .timeout(Duration::from_millis(config.read_timeout_ms))
             .open_native()
-            .map_err(|e| format!("打开 {port_name} 失败: {e}"))?;
+            .map_err(|e| {
+                IoError::new(
+                    ErrorCode::OpenFailed,
+                    ErrorStage::Open,
+                    format!("打开 {port_name} 失败: {e}"),
+                )
+            })?;
 
-        let reader_native = native
-            .try_clone_native()
-            .map_err(|e| format!("克隆串口读句柄失败: {e}"))?;
-        let port = Arc::new(Mutex::new(Box::new(native) as Box<dyn SerialPort>));
-        if discard_on_open {
-            let guard = port.lock().unwrap();
-            if let Err(e) = guard.clear(serialport::ClearBuffer::Input) {
-                tracing::warn!(port=%port_name,"打开时清除输入缓冲失败: {e}");
-            }
+        let reader_native = native.try_clone_native().map_err(|e| {
+            IoError::new(
+                ErrorCode::OpenFailed,
+                ErrorStage::Open,
+                format!("克隆串口读句柄失败: {e}"),
+            )
+        })?;
+        let discard = discard_input(&native, discard_on_open);
+        if let Some(Err(error)) = &discard {
+            tracing::warn!(port=%port_name,"打开时清除输入缓冲失败: {error}");
         }
-
+        let port = Arc::new(Mutex::new(Box::new(native) as Box<dyn SerialPort>));
         let buffer = RingBuf::new(config.buffer_size);
         let read_error = ReaderStatus::default();
         let reader = ReaderThread::start(reader_native, buffer.clone(), read_error.clone())
-            .map_err(|e| format!("启动读线程失败: {e}"))?;
+            .map_err(|e| {
+                IoError::new(
+                    ErrorCode::OpenFailed,
+                    ErrorStage::Open,
+                    format!("启动读线程失败: {e}"),
+                )
+            })?;
         let mut ports = self.ports.lock().unwrap();
-        if ports.contains_key(port_name) {
-            return Err(format!("端口 {port_name} 已打开，请先调用 uart_close"));
-        }
-        ports.insert(
-            port_name.to_owned(),
-            ActivePort {
-                port,
-                config,
-                port_name: port_name.to_owned(),
-                buffer,
-                _reader: Some(reader),
-                read_error,
-                delivery: Default::default(),
-                send: Arc::new(SendState::new()),
-                closing: Arc::new(AtomicUsize::new(0)),
-                interrupt: CancellationToken::new(),
-            },
-        );
-        Ok(())
+        let std::collections::hash_map::Entry::Vacant(entry) = ports.entry(port_name.to_owned())
+        else {
+            return Err(already_open(port_name));
+        };
+        let active = entry.insert(ActivePort {
+            port,
+            config,
+            port_name: port_name.to_owned(),
+            buffer,
+            _reader: Some(reader),
+            discard,
+            read_error,
+            delivery: Default::default(),
+            send: Arc::new(SendState::new()),
+            closing: Arc::new(AtomicUsize::new(0)),
+            interrupt: CancellationToken::new(),
+        });
+        Ok(active.snapshot())
     }
 }
 
@@ -181,35 +207,39 @@ impl PortRequest<'_> {
             read_timeout_ms,
         })
         .await
+        .map(drop)
     }
 
-    pub(crate) async fn configure_patch(self, patch: PortConfigPatch) -> Result<(), IoError> {
+    pub(crate) async fn configure_patch(
+        self,
+        patch: PortConfigPatch,
+    ) -> Result<AvailableInfo, IoError> {
         let (_guard, (port, mut config)) = self
             .acquire(|active| (active.port.clone(), active.config.clone()))
             .await?;
-        self.ensure_writable()?;
+        self.ensure_writable()
+            .map_err(|e| e.at(ErrorStage::Configure))?;
         let result = patch.apply(port.lock().unwrap().as_mut(), &mut config);
         // 驱动逐个设置字段，后续失败时仍发布已生效值。io_lock 保证期间连接不会被移除。
-        if let Some(active) = self.manager.ports.lock().unwrap().get_mut(self.name) {
-            active.config = config;
-        }
-        result.map_err(|e| {
-            IoError::new(
-                "configure",
-                format!("{e}，配置可能已部分生效，请用 uart_available 核对"),
-            )
-        })
+        let mut ports = self.manager.ports.lock().unwrap();
+        let active = ports
+            .get_mut(self.name)
+            .filter(|active| Arc::ptr_eq(&port, &active.port))
+            .ok_or_else(|| session_changed(self.name).at(ErrorStage::Configure))?;
+        active.config = config;
+        result?;
+        Ok(active.snapshot())
     }
 }
 
 impl SerialManager {
     /// 关闭目标连接。如有进行中的文件发送，先请求取消并等待其退出（至多 30 秒）。
-    pub async fn close(&self, port_name: &str) -> Result<(), String> {
+    pub async fn close(&self, port_name: &str) -> Result<(), IoError> {
         let (claim, send) = {
             let mut ports = self.ports.lock().unwrap();
             let active = ports
                 .get_mut(port_name)
-                .ok_or_else(|| not_open(port_name))?;
+                .ok_or_else(|| not_open(port_name).at(ErrorStage::Close))?;
             if active.closing.fetch_add(1, Ordering::SeqCst) == 0 {
                 // 即使 close 自身被取消，已经中止的旧请求也不能重新生效。
                 std::mem::take(&mut active.interrupt).cancel();
@@ -220,13 +250,21 @@ impl SerialManager {
             send.cancel();
             tokio::time::timeout(Duration::from_secs(30), send.wait_done())
                 .await
-                .map_err(|_| format!("端口 {port_name} 的文件发送未在 30s 内退出，关闭中止"))?;
+                .map_err(|_| {
+                    IoError::new(
+                        ErrorCode::CloseTimeout,
+                        ErrorStage::Close,
+                        format!("端口 {port_name} 的文件发送未在 30s 内退出，关闭中止"),
+                    )
+                })?;
         }
         let _guard = self.io_lock.lock().await;
         let mut ports = self.ports.lock().unwrap();
-        let active = ports.get(port_name).ok_or_else(|| not_open(port_name))?;
+        let active = ports
+            .get(port_name)
+            .ok_or_else(|| not_open(port_name).at(ErrorStage::Close))?;
         if !Arc::ptr_eq(&active.closing, &claim.0) {
-            return Err(session_changed(port_name));
+            return Err(session_changed(port_name).at(ErrorStage::Close));
         }
         let closed = ports.remove(port_name);
         drop(ports);

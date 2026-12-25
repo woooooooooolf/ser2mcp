@@ -51,8 +51,8 @@ async fn unread_snapshot_survives_overflow_and_only_settles_delta_once() {
             .read_snapshot(&info.id, 0)
             .await
             .unwrap_err()
-            .stage,
-        "snapshot"
+            .code,
+        ErrorCode::InvalidSnapshot
     );
 }
 
@@ -76,7 +76,10 @@ async fn stale_and_skipping_offsets_do_not_move_a_cursor_or_touch_live_bytes() {
         (&saved.id, usize::MAX),
     ] {
         let e = request(&m).read_snapshot(id, offset).await.unwrap_err();
-        assert_eq!(e.stage, "snapshot");
+        assert_eq!(
+            (e.code, e.stage),
+            (ErrorCode::InvalidSnapshot, ErrorStage::Snapshot)
+        );
         assert_eq!(e.snapshot.as_deref(), Some(&saved));
     }
     // 上一页只收到一部分，跨过先前返回位置的重读应仅推进新覆盖的范围。
@@ -117,7 +120,10 @@ async fn pending_snapshot_blocks_exchange_and_matching_before_writes() {
             .await
             .unwrap_err(),
     ] {
-        assert_eq!(err.stage, "snapshot_pending");
+        assert_eq!(
+            (err.code, err.stage),
+            (ErrorCode::SnapshotPending, ErrorStage::Snapshot)
+        );
         assert_eq!(err.snapshot.as_deref(), Some(&saved));
         assert_eq!((err.written, err.consumed_bytes), (0, 0));
     }
@@ -211,7 +217,7 @@ async fn failed_reply_keeps_full_prefix_available_even_when_first_page_is_short(
         .unwrap_err();
     assert_eq!(
         (err.stage, err.written, err.consumed_bytes),
-        ("reply_write", 2, 9)
+        (ErrorStage::ReplyWrite, 2, 9)
     );
     let saved = err.snapshot.unwrap();
     assert_eq!((saved.next_offset, saved.remaining_bytes), (0, 9));
@@ -290,7 +296,10 @@ async fn disconnect_stops_queued_io_and_prevents_new_writes() {
     let mut op = Box::pin(request(&m).write(b"NO"));
     poll_pending(op.as_mut()).await;
     disconnect(&m, "mock");
-    assert_eq!(prompt(op).await.unwrap_err().stage, "device_error");
+    assert_eq!(
+        prompt(op).await.unwrap_err().code,
+        ErrorCode::DeviceDisconnected
+    );
     drop(guard);
     for err in [
         request(&m)
@@ -304,7 +313,7 @@ async fn disconnect_stops_queued_io_and_prevents_new_writes() {
             .await
             .unwrap_err(),
     ] {
-        assert_eq!((err.stage, err.written), ("device_error", 0));
+        assert_eq!((err.code, err.written), (ErrorCode::DeviceDisconnected, 0));
     }
     assert_eq!(m.available("mock").baudrate, Some(DEFAULT_BAUDRATE));
     assert!(sent.lock().unwrap().is_empty());
@@ -340,12 +349,19 @@ async fn cancellation_and_clear_observe_delivery_commit_order() {
     let mut first = page(&m, 1).read(0, 1, 0).await.unwrap().page;
     rx.push(b"6");
     let delivery = m.ports.lock().unwrap()["mock"].delivery.clone();
-    assert!(delivery.lock().unwrap().clear(&rx, || true).is_err());
+
     assert_eq!(m.available("mock").buffered_bytes, 5);
     let cancel = CancellationToken::new();
     let old = m.request("mock", cancel.clone()).unwrap();
     cancel.cancel();
-    assert!(old.clear().is_err());
+    assert!(
+        delivery
+            .lock()
+            .unwrap()
+            .clear(&rx, || old.stopped())
+            .is_none()
+    );
+    assert_eq!(old.clear().unwrap_err().code, ErrorCode::Cancelled);
     assert_eq!(request(&m).clear().unwrap(), 5);
     // 模拟 reply 刷新期间并发 clear，刷新后不能再次公布失效 ID。
     let mut state = delivery.lock().unwrap();

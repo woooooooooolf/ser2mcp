@@ -26,13 +26,15 @@ pub use crate::ring::{MAX_BUFFER_SIZE, MAX_PATTERN_SIZE};
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 mod delivery;
+mod error;
+pub use error::{ErrorCode, ErrorStage, IoError};
 #[cfg(test)]
 pub(crate) mod mock;
 use delivery::Delivery;
 pub use delivery::{DEFAULT_PAGE_BYTES, MAX_PAGE_BYTES, PageSize, ReceivePage, SnapshotInfo};
 mod receive;
 mod request;
-pub use request::{IoError, PortRequest};
+pub use request::PortRequest;
 use tokio_util::sync::CancellationToken;
 mod session;
 #[cfg(test)]
@@ -45,6 +47,10 @@ use transfer::SendState;
 
 type PortHandle = Arc<Mutex<Box<dyn SerialPort>>>;
 
+/// 支持的最小波特率。
+pub const MIN_BAUDRATE: u32 = 50;
+/// 支持的最大波特率。
+pub const MAX_BAUDRATE: u32 = 4_000_000;
 /// 默认波特率（115200）。
 pub const DEFAULT_BAUDRATE: u32 = 115200;
 /// 串口驱动超时的默认配置值（毫秒）。不同平台的读写句柄设置不完全相同。
@@ -65,7 +71,7 @@ pub const MAX_READ_TIMEOUT_MS: u64 = 300_000;
 ///
 /// expect 持有 `io_lock` 直到超时返回，期间其它需要该锁的工具调用排队；
 /// 上限防止 LLM 传入任意大值导致工具面长时间不可用。
-pub const MAX_EXPECT_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_EXPECT_TIMEOUT_MS: u64 = MAX_READ_TIMEOUT_MS;
 /// `uart_send_file` 的 `gap_ms` 上限（毫秒，1 分钟）。
 ///
 /// 发送期间持有 `io_lock`，过大的片间间隔会让其它需要该锁的工具调用长时间排队；
@@ -126,42 +132,22 @@ pub fn parse_stop_bits(v: u8) -> Result<StopBits, String> {
     }
 }
 
-/// 解析校验：校验位（none/even/odd）。
-pub fn parse_parity(s: &str) -> Result<Parity, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "none" => Ok(Parity::None),
-        "even" => Ok(Parity::Even),
-        "odd" => Ok(Parity::Odd),
-        _ => Err(format!("parity 仅支持 none/even/odd，收到 {s:?}")),
-    }
-}
-
-/// 解析校验：流控（none/software/hardware）。
-pub fn parse_flow_control(s: &str) -> Result<FlowControl, String> {
-    match s.to_ascii_lowercase().as_str() {
-        "none" => Ok(FlowControl::None),
-        "software" | "xon_xoff" | "xon/xoff" => Ok(FlowControl::Software),
-        "hardware" | "rts_cts" | "rts/cts" => Ok(FlowControl::Hardware),
-        _ => Err(format!(
-            "flow_control 仅支持 none/software/hardware，收到 {s:?}"
-        )),
-    }
-}
-
 /// 解析校验：波特率（合理范围 50-4,000,000）。
 pub fn parse_baudrate(v: u32) -> Result<u32, String> {
-    if !(50..=4_000_000).contains(&v) {
+    if !(MIN_BAUDRATE..=MAX_BAUDRATE).contains(&v) {
         return Err(format!("baudrate 超出合理范围 (50-4,000,000)，收到 {v}"));
     }
     Ok(v)
 }
 
 /// 串口信息（`uart_list_ports` 返回值）。
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PortInfo {
     /// 串口名，如 `COM3`（Windows）或 `/dev/ttyUSB0`（Linux/macOS）。
     pub name: String,
     /// 端口类型：`usb` / `bluetooth` / `pci` / `unknown`。
+    #[schemars(extend("enum" = ["usb", "bluetooth", "pci", "unknown"]))]
     pub port_type: String,
     /// 人类可读描述（USB 设备为 vid/pid/序列号/产品名）。
     pub description: String,
@@ -185,7 +171,7 @@ pub struct ReadOutcome {
 }
 
 /// 读取返回原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadReason {
     /// 续取或复读历史快照，没有等待设备。
@@ -251,7 +237,7 @@ pub struct ExpectOptions {
 }
 
 /// 期待匹配返回原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpectReason {
     /// 读线程异常退出，保留尚未消费的尾部。
@@ -263,29 +249,42 @@ pub enum ExpectReason {
 }
 
 /// 运行时状态快照（`uart_available` 返回值）。
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AvailableInfo {
     /// 串口是否已打开。
     pub open: bool,
     /// 已打开的串口名（未打开时为 `None`）。
     pub port: Option<String>,
     /// 当前波特率。
+    #[schemars(range(min = MIN_BAUDRATE, max = MAX_BAUDRATE))]
     pub baudrate: Option<u32>,
     /// 当前数据位（5-8）。
+    #[schemars(range(min = 5, max = 8))]
     pub data_bits: Option<u8>,
     /// 当前校验位（none/even/odd）。
+    #[schemars(extend("enum" = ["none", "even", "odd", null]))]
     pub parity: Option<String>,
     /// 当前停止位（1 或 2）。
+    #[schemars(range(min = 1, max = 2))]
     pub stop_bits: Option<u8>,
     /// 当前流控（none/software/hardware）。
+    #[schemars(extend("enum" = ["none", "software", "hardware", null]))]
     pub flow_control: Option<String>,
     /// 当前读超时（毫秒）。
+    #[schemars(range(min = 0, max = MAX_READ_TIMEOUT_MS))]
     pub read_timeout_ms: Option<u64>,
     /// 环形缓冲容量（字节）。
+    #[schemars(range(min = 1, max = MAX_BUFFER_SIZE))]
     pub buffer_size: Option<usize>,
+    /// 打开时驱动是否确认已清除输入。未要求清除或会话未打开时为空。
+    pub input_discarded: Option<bool>,
+    /// 驱动清除失败时的诊断信息。关闭时清除记录。
+    pub discard_error: Option<String>,
     /// 最近一次非空接收快照，已读完仍可按 ID 和偏移重读。
     pub snapshot: Option<SnapshotInfo>,
     /// 快照未交付字节数与活动缓冲未读字节数之和。
+    #[schemars(range(max = 2 * MAX_BUFFER_SIZE))]
     pub buffered_bytes: usize,
     /// 当前是否存在未读缓冲数据（`buffered_bytes > 0` 的便捷快照）。
     pub pending: bool,
@@ -300,12 +299,14 @@ pub struct AvailableInfo {
 }
 
 /// 文件发送的进度快照（`uart_available` 的 `send` 字段）。
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendProgress {
     /// 是否正在发送文件。
     pub active: bool,
     /// 最近一次发送的结束原因：completed / duration_limit / cancelled / device_error / error；
     /// 无发送记录时为 `None`。
+    #[schemars(extend("enum" = ["completed", "duration_limit", "cancelled", "device_error", "error", null]))]
     pub last_reason: Option<String>,
     /// 驱动已接受的字节数（含失败片中的短写，base64 模式含换行），不保证对端收到。
     pub sent_bytes: u64,
@@ -315,11 +316,13 @@ pub struct SendProgress {
     pub chunks: u64,
 }
 /// `uart_send_file` 的返回统计。
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendFileOutcome {
     /// 结束原因：completed（全部输出已写入串口驱动）/ duration_limit（显式时限
     /// 到达）/ cancelled（被 `uart_send_cancel`、`uart_close` 或客户端取消通知
     /// 中止）/ device_error（读线程致命错误，如串口设备物理断开）。
+    #[schemars(extend("enum" = ["completed", "duration_limit", "cancelled", "device_error"]))]
     pub reason: String,
     /// 原始文件字节数（base64 模式下为编码前字节数）。
     pub raw_bytes: u64,
@@ -347,6 +350,7 @@ struct ActivePort {
     port_name: String,
     buffer: Arc<RingBuf>,
     read_error: ReaderStatus,
+    discard: Option<Result<(), String>>,
     delivery: Arc<Mutex<Delivery>>,
     send: Arc<SendState>,
     closing: Arc<AtomicUsize>,
@@ -354,13 +358,65 @@ struct ActivePort {
     interrupt: CancellationToken,
 }
 impl ActivePort {
+    // 由持有端口表锁的调用方从已确认的连接直接采样，避免重开后按名称误读另一会话。
+    fn snapshot(&self) -> AvailableInfo {
+        let delivery = self.delivery.lock().unwrap();
+        let (read_error, draining) = self.read_error.snapshot();
+        let (live, overflow_total) = self.buffer.stats();
+        let buffered = live + delivery.remaining();
+        let cfg = &self.config;
+        AvailableInfo {
+            open: true,
+            input_discarded: self.discard.as_ref().map(Result::is_ok),
+            discard_error: self
+                .discard
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .cloned(),
+            port: Some(self.port_name.clone()),
+            baudrate: Some(cfg.baudrate),
+            data_bits: Some(data_bits_to_u8(cfg.data_bits)),
+            parity: Some(
+                match cfg.parity {
+                    Parity::None => "none",
+                    Parity::Even => "even",
+                    Parity::Odd => "odd",
+                }
+                .into(),
+            ),
+            stop_bits: Some(stop_bits_to_u8(cfg.stop_bits)),
+            flow_control: Some(
+                match cfg.flow_control {
+                    FlowControl::None => "none",
+                    FlowControl::Hardware => "hardware",
+                    FlowControl::Software => "software",
+                }
+                .into(),
+            ),
+            read_timeout_ms: Some(cfg.read_timeout_ms),
+            buffer_size: Some(cfg.buffer_size),
+            snapshot: delivery.info(),
+            buffered_bytes: buffered,
+            pending: buffered > 0,
+            overflow_total,
+            read_error,
+            draining,
+            send: self.send.snapshot(),
+        }
+    }
+
     /// 关闭开始后，不允许排队的普通 I/O/配置在最终释放句柄前继续执行。
-    fn ensure_io_allowed(&self) -> Result<(), String> {
+    fn ensure_io_allowed(&self) -> Result<(), IoError> {
         if self.closing.load(Ordering::SeqCst) != 0 {
-            Err(format!(
-                "端口 {} 正在关闭，拒绝新的 I/O；请等待 uart_close 返回后再按需 uart_open",
-                self.port_name
-            ))
+            Err(IoError::new(
+                ErrorCode::PortClosing,
+                ErrorStage::Prepare,
+                format!(
+                    "端口 {} 正在关闭，拒绝新的 I/O；请等待 uart_close 返回后再按需 uart_open",
+                    self.port_name
+                ),
+            )
+            .with_field("port"))
         } else {
             Ok(())
         }
@@ -382,8 +438,14 @@ impl SerialManager {
     }
 
     /// 枚举本机可用串口。
-    pub fn list_ports(&self) -> Result<Vec<PortInfo>, String> {
-        let ports = serialport::available_ports().map_err(|e| format!("枚举串口失败: {e}"))?;
+    pub fn list_ports(&self) -> Result<Vec<PortInfo>, IoError> {
+        let ports = serialport::available_ports().map_err(|e| {
+            IoError::new(
+                ErrorCode::ListFailed,
+                ErrorStage::List,
+                format!("枚举串口失败: {e}"),
+            )
+        })?;
         Ok(ports
             .into_iter()
             .map(|p| PortInfo {
@@ -414,6 +476,8 @@ impl SerialManager {
         match ports.get(port_name) {
             None => AvailableInfo {
                 open: false,
+                input_discarded: None,
+                discard_error: None,
                 port: None,
                 baudrate: None,
                 data_bits: None,
@@ -430,55 +494,27 @@ impl SerialManager {
                 draining: false,
                 send: SendProgress::default(),
             },
-            Some(active) => {
-                let delivery = active.delivery.lock().unwrap();
-                let (read_error, draining) = active.read_error.snapshot();
-                let (live, overflow_total) = active.buffer.stats();
-                let buffered = live + delivery.remaining();
-                let cfg = &active.config;
-                AvailableInfo {
-                    open: true,
-                    port: Some(active.port_name.clone()),
-                    baudrate: Some(cfg.baudrate),
-                    data_bits: Some(data_bits_to_u8(cfg.data_bits)),
-                    parity: Some(
-                        match cfg.parity {
-                            Parity::None => "none",
-                            Parity::Even => "even",
-                            Parity::Odd => "odd",
-                        }
-                        .into(),
-                    ),
-                    stop_bits: Some(stop_bits_to_u8(cfg.stop_bits)),
-                    flow_control: Some(
-                        match cfg.flow_control {
-                            FlowControl::None => "none",
-                            FlowControl::Hardware => "hardware",
-                            FlowControl::Software => "software",
-                        }
-                        .into(),
-                    ),
-                    read_timeout_ms: Some(cfg.read_timeout_ms),
-                    buffer_size: Some(cfg.buffer_size),
-                    snapshot: delivery.info(),
-                    buffered_bytes: buffered,
-                    pending: buffered > 0,
-                    overflow_total,
-                    read_error,
-                    draining,
-                    send: active.send.snapshot(),
-                }
-            }
+            Some(active) => active.snapshot(),
         }
     }
 }
 
-fn not_open(name: &str) -> String {
-    format!("端口 {name} 未打开，请先调用 uart_open")
+fn not_open(name: &str) -> IoError {
+    IoError::new(
+        ErrorCode::PortNotOpen,
+        ErrorStage::Prepare,
+        format!("端口 {name} 未打开，请先调用 uart_open"),
+    )
+    .with_field("port")
 }
 
-fn session_changed(name: &str) -> String {
-    format!("端口 {name} 已重新打开，拒绝在新连接上执行旧请求")
+fn session_changed(name: &str) -> IoError {
+    IoError::new(
+        ErrorCode::SessionChanged,
+        ErrorStage::Prepare,
+        format!("端口 {name} 已重新打开，拒绝在新连接上执行旧请求"),
+    )
+    .with_field("port")
 }
 
 fn data_bits_to_u8(v: DataBits) -> u8 {
@@ -497,83 +533,42 @@ fn stop_bits_to_u8(v: StopBits) -> u8 {
     }
 }
 
-#[derive(Debug)]
-enum WriteFailure {
-    Cancelled {
-        accepted: usize,
-    },
-    Write {
-        accepted: usize,
-        error: std::io::Error,
-    },
-    Flush {
-        accepted: usize,
-        error: std::io::Error,
-    },
-}
-
-impl WriteFailure {
-    fn stage(&self) -> &'static str {
-        match self {
-            Self::Write { .. } | Self::Cancelled { .. } => "write",
-            Self::Flush { .. } => "flush",
-        }
-    }
-
-    fn accepted(&self) -> usize {
-        match self {
-            Self::Write { accepted, .. }
-            | Self::Flush { accepted, .. }
-            | Self::Cancelled { accepted } => *accepted,
-        }
-    }
-}
-
-impl std::fmt::Display for WriteFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (stage, error) = match self {
-            Self::Cancelled { accepted } => {
-                return write!(
-                    f,
-                    "写入已中止（驱动已接受 {accepted} 字节，对端接收状态未知）"
-                );
-            }
-            Self::Write { error, .. } => ("写入", error),
-            Self::Flush { error, .. } => ("flush", error),
-        };
-        write!(
-            f,
-            "{stage}失败: {error}（本次写入驱动已接受 {} 字节，对端接收状态未知）",
-            self.accepted()
-        )
-    }
-}
-
-/// 调用方持有全局 I/O 锁。只统计 write 明确返回的字节数，保留 flush 失败阶段。
+/// 调用方持有全局 I/O 锁。短写后复查停止原因，仅累计驱动明确接受的字节数。
 fn write_locked(
     port: &PortHandle,
     data: &[u8],
-    stopped: impl Fn() -> bool,
-) -> Result<usize, WriteFailure> {
+    check: impl Fn() -> Result<(), IoError>,
+) -> Result<usize, IoError> {
     let mut port = port.lock().unwrap();
     let mut accepted = 0;
     while accepted < data.len() {
-        // 短写之后，剩余字节仍未提交。若当前系统调用已接受全部数据，则完成 flush。
-        if stopped() {
-            return Err(WriteFailure::Cancelled { accepted });
-        }
-        let n = port
-            .write(&data[accepted..])
-            .map_err(|error| WriteFailure::Write { accepted, error })?;
+        check().map_err(|e| e.at(ErrorStage::Write).after_write(accepted))?;
+        let n = port.write(&data[accepted..]).map_err(|error| {
+            IoError::new(
+                ErrorCode::WriteFailed,
+                ErrorStage::Write,
+                format!("写入失败: {error}"),
+            )
+            .after_write(accepted)
+        })?;
         if n == 0 {
-            return Err(WriteFailure::Write {
-                accepted,
-                error: std::io::Error::new(std::io::ErrorKind::WriteZero, "串口返回 0 字节"),
-            });
+            return Err(IoError::new(
+                ErrorCode::WriteFailed,
+                ErrorStage::Write,
+                "写入失败: 串口返回 0 字节",
+            )
+            .after_write(accepted));
         }
         accepted += n;
     }
-    port.flush()
-        .map_err(|error| WriteFailure::Flush { accepted, error })?;
+    // 已接受完整数据时仍要完成 flush，失败时保留驱动已接受的全部字节。
+    port.flush().map_err(|error| {
+        IoError::new(
+            ErrorCode::FlushFailed,
+            ErrorStage::Flush,
+            format!("flush 失败: {error}"),
+        )
+        .after_write(accepted)
+    })?;
     Ok(accepted)
 }

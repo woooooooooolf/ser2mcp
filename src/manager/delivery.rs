@@ -32,17 +32,23 @@ impl TryFrom<usize> for PageSize {
 }
 
 /// 最近一次非空接收快照。next_offset 表示服务端已经返回过的连续前缀长度。
-#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotInfo {
     /// 仅在本次服务进程与当前连接内使用。关闭、清空、下一次非空捕获使旧 ID 失效。
+    #[schemars(length(min = 1))]
     pub id: String,
     /// 截获本批数据的工具名。
+    #[schemars(extend("enum" = ["uart_read", "uart_exchange", "uart_expect", "uart_expect_send"]))]
     pub source: &'static str,
     /// 本快照的原始字节数。
+    #[schemars(range(min=1,max=MAX_BUFFER_SIZE))]
     pub total_bytes: usize,
     /// 继续读取时的原始字节偏移。复读旧页不会回退这个位置。
+    #[schemars(range(min=0,max=MAX_BUFFER_SIZE))]
     pub next_offset: usize,
     /// 本快照中尚未返回的字节数，不含后续到达的串口数据。
+    #[schemars(range(min=0,max=MAX_BUFFER_SIZE))]
     pub remaining_bytes: usize,
     /// 本次捕获时的覆盖增量，供首响应丢失后核对。不能按页累加。
     pub overflow_delta: u64,
@@ -137,13 +143,11 @@ impl Delivery {
         &mut self,
         ring: &RingBuf,
         stopped: impl FnOnce() -> bool,
-    ) -> Result<usize, IoError> {
-        let live = ring
-            .clear_if(stopped)
-            .ok_or_else(|| "请求取消或连接关闭，保留缓冲与快照".to_string())?;
+    ) -> Option<usize> {
+        let live = ring.clear_if(stopped)?;
         let unread = self.remaining();
         self.saved = None;
-        Ok(unread + live)
+        Some(unread + live)
     }
 
     pub(super) fn require_drained(&self) -> Result<(), IoError> {
@@ -153,9 +157,9 @@ impl Delivery {
         Err(IoError {
             snapshot: self.info().map(Box::new),
             ..IoError::new(
-                "snapshot_pending",
-                "上次接收仍有未读页，请用 uart_read 续取，或确认允许丢弃后 uart_clear。本次未写入"
-                    .into(),
+                ErrorCode::SnapshotPending,
+                ErrorStage::Snapshot,
+                "上次接收仍有未读页，请用 uart_read 续取，或确认允许丢弃后 uart_clear。本次未写入",
             )
         })
     }
@@ -167,29 +171,36 @@ impl Delivery {
         size: PageSize,
         cursor: Option<(&str, usize)>,
     ) -> Result<Option<ReceivePage>, IoError> {
-        let (saved, offset) =
-            match (self.saved.as_mut(), cursor) {
-                (Some(saved), Some((id, offset)))
-                    if saved.info.id == id
-                        && offset < saved.bytes.len()
-                        && offset <= saved.info.next_offset =>
-                {
-                    (saved, offset)
-                }
-                (_, Some(_)) => return Err(IoError {
+        let (saved, offset) = match (self.saved.as_mut(), cursor) {
+            (Some(saved), Some((id, offset)))
+                if saved.info.id == id
+                    && offset < saved.bytes.len()
+                    && offset <= saved.info.next_offset =>
+            {
+                (saved, offset)
+            }
+            (current, Some((id, _))) => {
+                let field = if current.is_some_and(|saved| saved.info.id == id) {
+                    "offset"
+                } else {
+                    "snapshot_id"
+                };
+                return Err(IoError {
                     snapshot: self.info().map(Box::new),
                     ..IoError::new(
-                        "snapshot",
-                        "快照已失效或偏移越界，不能跳过未读字节。请用 uart_available 核对当前快照"
-                            .into(),
+                        ErrorCode::InvalidSnapshot,
+                        ErrorStage::Snapshot,
+                        "快照已失效或偏移越界，不能跳过未读字节。请用 uart_available 核对当前快照",
                     )
-                }),
-                (Some(saved), None) if saved.info.remaining_bytes > 0 => {
-                    let offset = saved.info.next_offset;
-                    (saved, offset)
-                }
-                (_, None) => return Ok(None),
-            };
+                    .with_field(field)
+                });
+            }
+            (Some(saved), None) if saved.info.remaining_bytes > 0 => {
+                let offset = saved.info.next_offset;
+                (saved, offset)
+            }
+            (_, None) => return Ok(None),
+        };
         let (live, total) = ring.stats();
         Ok(Some(saved.page(offset, size, live, total)))
     }

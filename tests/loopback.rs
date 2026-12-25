@@ -48,9 +48,7 @@ async fn read_all_hex(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) -> Stri
     let mut args = json!({"port":port, "read_mode":"hex","max_bytes":1_000_000,"idle_ms":500, "timeout_ms":15_000});
     let mut pages = Vec::new();
     loop {
-        let r = call(client, "uart_read", args).await.unwrap();
-        assert!(!r.is_error.unwrap_or(false), "uart_read 报错: {r:?}");
-        let v = r.structured_content.expect("应有结构化返回");
+        let v = call(client, "uart_read", args).await.unwrap();
         assert!(v["read_error"].is_null());
         pages.push(v["data"].as_str().unwrap().to_owned());
         let snapshot = &v["snapshot"];
@@ -72,22 +70,20 @@ async fn open_port_with_buffer(
     port: &str,
     buffer_size: usize,
 ) {
-    let r = call(
+    call(
         client,
         "uart_open",
         json!({"port": port, "baudrate": 115200, "buffer_size": buffer_size}),
     )
     .await
     .expect("uart_open 调用失败");
-    assert!(!r.is_error.unwrap_or(false), "uart_open 报错: {r:?}");
 }
 
 async fn wait_for_buffered(client: &rmcp::Peer<rmcp::RoleClient>, port: &str, minimum: u64) {
     for _ in 0..100 {
-        let r = call(client, "uart_available", json!({"port": port}))
+        let v = call(client, "uart_available", json!({"port": port}))
             .await
             .expect("uart_available 调用失败");
-        let v = r.structured_content.expect("应有结构化返回");
         if v["buffered_bytes"].as_u64().unwrap_or_default() >= minimum {
             return;
         }
@@ -98,10 +94,9 @@ async fn wait_for_buffered(client: &rmcp::Peer<rmcp::RoleClient>, port: &str, mi
 
 async fn wait_for_send_active(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     for _ in 0..100 {
-        let r = call(client, "uart_available", json!({"port": port}))
+        let v = call(client, "uart_available", json!({"port": port}))
             .await
             .expect("uart_available 调用失败");
-        let v = r.structured_content.expect("应有结构化返回");
         if v["send"]["active"] == json!(true) {
             return;
         }
@@ -185,15 +180,15 @@ async fn exercise_loopback(port: String) {
 async fn reply_newline(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     open_port(client, port).await;
     let marker = "EXPECT-SEND-PATTERN";
-    let r = call(
+    call(
         client,
         "uart_write",
         json!({"port": port, "data": marker, "mode": "text"}),
     )
     .await
     .expect("uart_write 调用失败");
-    assert!(!r.is_error.unwrap_or(false), "uart_write 报错: {r:?}");
-    let r = call(
+
+    let v = call(
         client,
         "uart_expect_send",
         json!({
@@ -204,15 +199,48 @@ async fn reply_newline(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
             "reply_mode": "text",
             "newline": "crlf",
             "read_mode": "text-escaped",
+            "limit_bytes": 1,
             "timeout_ms": 3000
         }),
     )
     .await
     .expect("uart_expect_send 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["matched"], json!(true), "应命中回环 marker: {v:?}");
     assert_eq!(v["written"], json!(3), "reply 应追加 CRLF: {v:?}");
     assert_eq!(v["newline"], json!("crlf"));
+    let snapshot = &v["snapshot"];
+    assert_eq!(snapshot["remaining_bytes"], marker.len() - 1);
+    let blocked = call(
+        client,
+        "uart_expect_send",
+        json!({
+            "port":port, "pattern":"52", "reply":"21", "timeout_ms":0
+        }),
+    )
+    .await
+    .expect_err("未交付页必须阻止另一次自动回复");
+    assert_eq!(blocked["code"], "snapshot_pending");
+    assert_eq!(blocked["written"], 0);
+    assert_eq!(blocked["snapshot"]["id"], snapshot["id"]);
+    let stale = call(
+        client,
+        "uart_read",
+        json!({"port":port,"snapshot_id":"stale","offset":0}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale["code"], "invalid_snapshot");
+    assert_eq!(stale["written"], 0);
+    let rest = call(
+        client,
+        "uart_read",
+        json!({
+            "port":port,"snapshot_id":snapshot["id"],"offset":1,"read_mode":"text"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rest["data"], &marker[1..]);
     let reply_hex = read_all_hex(client, port).await;
     assert_eq!(
         hex::decode(&reply_hex).expect("hex 解码失败"),
@@ -223,17 +251,17 @@ async fn reply_newline(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
 
 async fn match_scope(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     let scope_marker = "SCOPE-NEW-MARK";
-    let r = call(
+    call(
         client,
         "uart_write",
         json!({"port": port, "data": scope_marker, "mode": "text"}),
     )
     .await
     .expect("预置 match_scope 历史缓冲失败");
-    assert!(!r.is_error.unwrap_or(false));
+
     wait_for_buffered(client, port, scope_marker.len() as u64).await;
 
-    let r = call(
+    let v = call(
         client,
         "uart_expect_send",
         json!({
@@ -248,7 +276,6 @@ async fn match_scope(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     )
     .await
     .expect("match_scope=new expect_send 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(
         v["matched"],
         json!(false),
@@ -262,7 +289,7 @@ async fn match_scope(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
         "未消费的历史 marker 应明确标记 pending: {v:?}"
     );
 
-    let r = call(
+    let v = call(
         client,
         "uart_expect",
         json!({
@@ -278,7 +305,6 @@ async fn match_scope(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     )
     .await
     .expect("match_scope=new expect 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["matched"], json!(true), "调用后新 marker 应命中: {v:?}");
     assert_eq!(v["match_scope"], json!("new"));
     assert_eq!(
@@ -290,7 +316,7 @@ async fn match_scope(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
 
 async fn ansi_and_utf8(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     let ansi_payload = b"\x1b[31mAB\x1b[0m\x1b[32mCD\x1b[0m|ANSI-TAIL";
-    let r = call(
+    let v = call(
         client,
         "uart_expect",
         json!({
@@ -306,11 +332,10 @@ async fn ansi_and_utf8(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     )
     .await
     .expect("原始 ANSI 匹配调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["matched"], json!(false), "原始匹配不应跨 ANSI: {v:?}");
     assert_eq!(v["pending"], json!(true));
 
-    let r = call(
+    let v = call(
         client,
         "uart_expect",
         json!({
@@ -324,7 +349,6 @@ async fn ansi_and_utf8(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     )
     .await
     .expect("忽略 ANSI 匹配调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["matched"], json!(true), "应匹配可见 ABCD: {v:?}");
     assert_eq!(v["ignore_ansi"], json!(true));
     assert_eq!(
@@ -343,8 +367,6 @@ async fn ansi_and_utf8(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
         "ignore_ansi":true,"read_mode":"text-escaped","timeout_ms":2000}),
     )
     .await
-    .unwrap()
-    .structured_content
     .unwrap();
     assert_eq!(v["matched"], json!(true), "{v:?}");
     assert_eq!(v["data"], json!(hex::encode_escaped(text.as_bytes())));
@@ -353,17 +375,17 @@ async fn ansi_and_utf8(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
 async fn exchange_history(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     let old = b"OLD-BUFFER|";
     let new = b"NEW-RESPONSE";
-    let r = call(
+    call(
         client,
         "uart_write",
         json!({"port": port, "data": String::from_utf8_lossy(old), "mode": "text"}),
     )
     .await
     .expect("预置历史缓冲失败");
-    assert!(!r.is_error.unwrap_or(false), "uart_write 报错: {r:?}");
+
     wait_for_buffered(client, port, old.len() as u64).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let r = call(
+    let v = call(
         client,
         "uart_exchange",
         json!({
@@ -377,7 +399,6 @@ async fn exchange_history(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
     )
     .await
     .expect("uart_exchange 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     let exchange_data =
         hex::decode(v["data"].as_str().expect("应返回 hex data")).expect("exchange hex 解码失败");
     assert_eq!([old.as_slice(), new.as_slice()].concat(), exchange_data);
@@ -415,11 +436,10 @@ async fn concurrent_clear(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
                 .expect("并发 uart_clear 失败");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let r = exchange_task
+        let v = exchange_task
             .await
             .expect("竞态 exchange task 崩溃")
             .expect("竞态 uart_exchange 调用失败");
-        let v = r.structured_content.expect("应有结构化返回");
         let bytes = v["bytes"].as_u64().unwrap();
         let reason = v["reason"].as_str().unwrap();
         assert!(
@@ -430,15 +450,13 @@ async fn concurrent_clear(client: &rmcp::Peer<rmcp::RoleClient>, port: &str) {
 }
 
 async fn send_raw(client: &rmcp::Peer<rmcp::RoleClient>, port: &str, tmp: &TempFile, data: &[u8]) {
-    let r = call(
+    let v = call(
         client,
         "uart_send_file",
         json!({"port": port, "path": tmp.path, "expected_raw_bytes": data.len(), "mode": "text", "chunk_size": 1024}),
     )
     .await
     .expect("send_file 调用失败");
-    assert!(!r.is_error.unwrap_or(false), "send_file 报错: {r:?}");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["reason"], json!("completed"), "text 发送应完成: {v:?}");
     assert_eq!(v["raw_bytes"], json!(data.len() as u64));
     assert_eq!(v["sent_bytes"], json!(data.len() as u64));
@@ -464,14 +482,13 @@ async fn send_base64(
     let _ = call(client, "uart_clear", json!({"port": port}))
         .await
         .expect("uart_clear 调用失败");
-    let r = call(
+    let v = call(
         client,
         "uart_send_file",
         json!({"port": port, "path": tmp.path, "expected_raw_bytes": data.len(), "mode": "base64", "chunk_size": 57}),
     )
     .await
     .expect("send_file 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["reason"], json!("completed"));
     let sent = v["sent_bytes"].as_u64().unwrap();
     assert!(sent > data.len() as u64, "base64 应膨胀: {sent}");
@@ -498,14 +515,13 @@ async fn overflow_accounting(
         .await
         .expect("uart_close 调用失败");
     open_port_with_buffer(client, port, 1024).await;
-    let r = call(
+    let v = call(
         client,
         "uart_send_file",
         json!({"port": port, "path": tmp.path, "mode": "text", "chunk_size": 1024}),
     )
     .await
     .expect("小缓冲 send_file 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     // 新会话尚无既往溢出。发送返回可能早于回环读线程，不能要求此时已经观察到覆盖。
     assert_eq!(v["overflow_delta"], v["overflow_total"]);
     // 等待最后一批回环数据抵达。精确核对覆盖量，不能只检查是否单调。
@@ -513,8 +529,6 @@ async fn overflow_accounting(
     loop {
         let current = call(client, "uart_available", json!({"port":port}))
             .await
-            .unwrap()
-            .structured_content
             .unwrap();
         let total = current["overflow_total"].as_u64().unwrap()
             + current["buffered_bytes"].as_u64().unwrap();
@@ -530,10 +544,9 @@ async fn overflow_accounting(
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let r = call(client, "uart_available", json!({"port": port}))
+    let available = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("uart_available 调用失败");
-    let available = r.structured_content.expect("应有结构化返回");
     assert!(
         available["overflow_total"].as_u64().unwrap() >= v["overflow_total"].as_u64().unwrap(),
         "返回后尾部上行数据只能让累计溢出增长: send={v:?}, available={available:?}"
@@ -565,20 +578,18 @@ async fn cancel_transfer(
         .await
     });
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let r = call(client, "uart_send_cancel", json!({"port": port}))
+    let v = call(client, "uart_send_cancel", json!({"port": port}))
         .await
         .expect("uart_send_cancel 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(
         v["cancelled"],
         json!(true),
         "发送中取消应返回 cancelled=true: {v:?}"
     );
-    let r = send_task
+    let v = send_task
         .await
         .expect("send_file task 崩溃")
         .expect("send_file 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(
         v["reason"],
         json!("cancelled"),
@@ -589,10 +600,9 @@ async fn cancel_transfer(
         "应只发送部分: {v:?}"
     );
 
-    let r = call(client, "uart_available", json!({"port": port}))
+    let v = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("uart_available 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["send"]["active"], json!(false));
     assert_eq!(v["send"]["last_reason"], json!("cancelled"));
 }
@@ -606,7 +616,7 @@ async fn limited_duration(
     let _ = call(client, "uart_clear", json!({"port": port}))
         .await
         .expect("时限测试前 uart_clear 调用失败");
-    let r = call(
+    let v = call(
         client,
         "uart_send_file",
         json!({
@@ -619,7 +629,6 @@ async fn limited_duration(
     )
     .await
     .expect("max_duration_ms send_file 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(
         v["reason"],
         json!("duration_limit"),
@@ -634,10 +643,9 @@ async fn limited_duration(
         v["sent_bytes"].as_u64().unwrap() < data.len() as u64,
         "时限停止不应发完整文件: {v:?}"
     );
-    let r = call(client, "uart_available", json!({"port": port}))
+    let available = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("时限停止后 uart_available 调用失败");
-    let available = r.structured_content.expect("应有结构化返回");
     assert_eq!(available["send"]["active"], json!(false));
     assert_eq!(available["send"]["last_reason"], json!("duration_limit"));
 }
@@ -671,74 +679,52 @@ async fn close_during_transfer(
     // 移除；两种结果都必须报错，不能抢在最终释放前产生外部副作用或隐式重开。
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    let r = call(
+    let error = call(
         client,
         "uart_write",
         json!({"port": port, "data": "CLOSE-RACE-WRITE", "mode": "text"}),
     )
     .await
-    .expect("关闭期间 uart_write 调用失败");
-    assert!(
-        r.is_error.unwrap_or(false),
-        "关闭开始后的 uart_write 必须拒绝执行: {r:?}"
-    );
-    let error = r
-        .structured_content
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert!(
-        error.contains("正在关闭") || error.contains("未打开"),
-        "close/write 交叠时应明确报告关闭中或已关闭: {r:?}"
-    );
+    .expect_err("关闭开始后的写入必须失败");
+    assert!(matches!(
+        error["code"].as_str(),
+        Some("port_closing" | "port_not_open")
+    ));
+    assert_eq!(error["written"], 0);
 
     let r = close_task
         .await
         .expect("uart_close task 崩溃")
         .expect("uart_close 调用失败");
     assert_eq!(
-        r.structured_content.as_ref().and_then(|v| v.get("closed")),
+        r.get("closed"),
         Some(&json!(true)),
         "close 应成功并中断发送: {r:?}"
     );
-    let r = send_task
+    let v = send_task
         .await
         .expect("send_file task 崩溃")
         .expect("send_file 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(
         v["reason"],
         json!("cancelled"),
         "close 中断后 send_file 应返回 cancelled: {v:?}"
     );
     assert!(v["sent_bytes"].as_u64().unwrap() < data.len() as u64);
-    let r = call(client, "uart_available", json!({"port": port}))
+    let v = call(client, "uart_available", json!({"port": port}))
         .await
         .expect("uart_available 调用失败");
-    let v = r.structured_content.expect("应有结构化返回");
     assert_eq!(v["open"], json!(false), "close 后端口应已关闭");
 
-    let r = call(
+    let error = call(
         client,
         "uart_write",
         json!({"port": port, "data": "AFTER-CLOSE", "mode": "text"}),
     )
     .await
-    .expect("close 返回后的 uart_write 调用失败");
-    assert!(
-        r.is_error.unwrap_or(false),
-        "close 返回后的 uart_write 必须报未打开，不能隐式重开: {r:?}"
-    );
-    assert!(
-        r.structured_content
-            .as_ref()
-            .and_then(|v| v.get("error"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .contains("未打开"),
-        "close 返回后的错误应明确说明端口未打开: {r:?}"
-    );
+    .expect_err("关闭后的写入必须失败");
+    assert_eq!(error["code"], "port_not_open");
+    assert_eq!(error["written"], 0);
 }
 /// 手写按行分隔的 JSON-RPC 帧，验证 `notifications/cancelled`
 /// 能中止进行中的 `uart_send_file`（rmcp 服务端收到取消通知会 cancel 请求级
@@ -790,6 +776,11 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
         }
     }
 
+    fn tool_success(frame: &Value) -> Value {
+        let result = serde_json::from_value(frame["result"].clone()).expect("无有效工具响应");
+        common::decode_reply(result).expect("原始 stdio 调用应成功")
+    }
+
     // initialize
     send_frame(
         &mut stdin,
@@ -826,7 +817,8 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
     next_id += 1;
     let resp = read_frame_timeout(&mut reader, "uart_open").await;
     assert_eq!(
-        resp["result"]["structuredContent"]["open"], true,
+        tool_success(&resp)["open"],
+        true,
         "uart_open 失败: {resp:?}"
     );
 
@@ -864,7 +856,8 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
                 send_frame(stdin, &message).await;
                 let resp = read_frame(reader).await;
                 assert_eq!(resp["id"], id, "意外响应 {resp:?}");
-                let send = &resp["result"]["structuredContent"]["send"];
+                let status = tool_success(&resp);
+                let send = &status["send"];
                 if send["active"] == active && send["sent_bytes"].as_u64().is_some_and(|n| n > 0) {
                     break send.clone();
                 }
@@ -901,7 +894,7 @@ async fn raw_cancelled_notification_test(port: &str, path: &std::path::Path) {
     .await;
     let response = read_frame_timeout(&mut reader, "close").await;
     assert_eq!(response["id"], next_id);
-    assert_eq!(response["result"]["structuredContent"]["closed"], true);
+    assert_eq!(tool_success(&response)["closed"], true);
     stdin.shutdown().await.unwrap();
     let _ = child.kill().await;
     let _ = child.wait().await;
