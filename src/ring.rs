@@ -530,6 +530,11 @@ impl AnsiState {
 }
 
 #[cfg(test)]
+mod benchmark;
+#[cfg(test)]
+mod differential;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
