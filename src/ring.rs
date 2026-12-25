@@ -57,21 +57,26 @@ impl RingBuf {
         (inner.len, inner.write_revision, inner.last_write.elapsed())
     }
 
-    /// 只提交仍与读取条件相符的非空快照。长度能发现清空或消费，版本能发现
-    /// 相同长度下的覆盖及清空后重新写入。驱动查询无须占用缓冲锁。
-    pub(crate) fn take_if_unchanged(&self, len: usize, revision: u64) -> Option<(Vec<u8>, u64)> {
+    /// 条件满足时复核快照，超时时传 None 获取最新快照。取消与消费的分界在缓冲锁内。
+    pub(crate) fn take_for_read(
+        &self,
+        snapshot: Option<(usize, u64)>,
+        stopped: impl FnOnce() -> bool,
+    ) -> Option<(Vec<u8>, u64, u64)> {
         let mut inner = self.inner.lock().unwrap();
-        if len == 0 || inner.len != len || inner.write_revision != revision {
+        if snapshot.is_some_and(|(len, revision)| {
+            len == 0 || inner.len != len || inner.write_revision != revision
+        }) || stopped()
+        {
             return None;
         }
-        Some(inner.take_all())
+        let (data, overflow) = inner.take_all();
+        Some((data, overflow, inner.write_revision))
     }
 
-    /// 超时时即使缓冲为空也要取走快照，写入版本与返回的数据同时采集。
-    pub(crate) fn take_all_with_revision(&self) -> (Vec<u8>, u64, u64) {
-        let mut inner = self.inner.lock().unwrap();
-        let (data, overflow) = inner.take_all();
-        (data, overflow, inner.write_revision)
+    /// 实际存储容量，按原始字节计。
+    pub(crate) fn capacity(&self) -> usize {
+        self.inner.lock().unwrap().capacity
     }
 
     /// 当前未读字节数与累计溢出字节数。
@@ -153,7 +158,7 @@ impl RingBuf {
         prepared: &mut PreparedPattern<'a>,
         consume: bool,
     ) -> (Option<usize>, Vec<u8>, u64) {
-        self.find_and_take_before(prepared, consume, None)
+        self.find_and_take_before(prepared, consume, None, || false)
     }
 
     /// 截止时间在缓冲锁内检查。即使等待锁或查找期间到期，也不能消费数据或触发回复。
@@ -162,9 +167,10 @@ impl RingBuf {
         prepared: &mut PreparedPattern<'a>,
         consume: bool,
         deadline: Option<Instant>,
+        stopped: impl Fn() -> bool,
     ) -> (Option<usize>, Vec<u8>, u64) {
         let mut inner = self.inner.lock().unwrap();
-        let expired = || deadline.is_some_and(|limit| Instant::now() >= limit);
+        let expired = || stopped() || deadline.is_some_and(|limit| Instant::now() >= limit);
         if expired() {
             return (None, Vec::new(), inner.overflow_total);
         }
@@ -207,13 +213,16 @@ impl RingBuf {
 
     /// 清空未读数据（溢出计数保留）。
     pub fn clear(&self) {
-        self.clear_counted();
+        self.clear_if(|| false);
     }
 
-    /// 在同一次加锁下清空并返回实际丢弃的字节数。
-    pub(crate) fn clear_counted(&self) -> usize {
+    /// 在同一次加锁下检查取消并返回实际丢弃的字节数。
+    pub(crate) fn clear_if(&self, stopped: impl FnOnce() -> bool) -> Option<usize> {
         let mut inner = self.inner.lock().unwrap();
-        std::mem::take(&mut inner.len)
+        if stopped() {
+            return None;
+        }
+        Some(std::mem::take(&mut inner.len))
     }
 
     /// 等待下一次写入（或超时由调用方负责）。
@@ -505,7 +514,7 @@ mod tests {
         let buffer = RingBuf::new(16);
         buffer.push(b"READY");
         let mut prepared = PreparedPattern::new(b"READY", false, None);
-        let miss = buffer.find_and_take_before(&mut prepared, true, Some(Instant::now()));
+        let miss = buffer.find_and_take_before(&mut prepared, true, Some(Instant::now()), || false);
         assert_eq!(miss, (None, Vec::new(), 0));
         assert_eq!(buffer.stats(), (5, 0));
         assert_eq!(
@@ -908,32 +917,51 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_search_or_before_drain_preserves_rx() {
+        let rb = RingBuf::new(16);
+        rb.push(b"READY");
+        let mut prepared = PreparedPattern::new(b"READY", false, None);
+        let checks = std::cell::Cell::new(0);
+        let found = rb.find_and_take_before(&mut prepared, true, None, || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        });
+        assert_eq!(found, (None, vec![], 0));
+        assert!(rb.take_for_read(None, || true).is_none());
+        assert!(rb.take_for_read(Some((5, 1)), || true).is_none());
+        assert_eq!(rb.take_all().0, b"READY");
+    }
+
+    #[test]
     fn read_snapshot_rejects_clears_replacements_and_overwrites() {
         let rb = RingBuf::new(4);
-        assert!(rb.take_if_unchanged(0, 0).is_none());
+        assert!(rb.take_for_read(Some((0, 0)), || false).is_none());
         rb.push(b"ABCD");
         let (len, revision, _) = rb.read_snapshot();
-        assert_eq!(rb.clear_counted(), 4);
-        assert_eq!(rb.clear_counted(), 0);
-        assert!(rb.take_if_unchanged(len, revision).is_none());
+        assert_eq!(rb.clear_if(|| false).unwrap(), 4);
+        assert_eq!(rb.clear_if(|| false).unwrap(), 0);
+        assert!(rb.take_for_read(Some((len, revision)), || false).is_none());
         rb.push(b"EFGH");
-        assert!(rb.take_if_unchanged(len, revision).is_none());
+        assert!(rb.take_for_read(Some((len, revision)), || false).is_none());
 
         let (len, revision, _) = rb.read_snapshot();
         rb.push(b"I");
-        assert!(rb.take_if_unchanged(len, revision).is_none());
+        assert!(rb.take_for_read(Some((len, revision)), || false).is_none());
         let (len, revision, _) = rb.read_snapshot();
         assert_eq!(
-            rb.take_if_unchanged(len, revision),
-            Some((b"FGHI".to_vec(), 1))
+            rb.take_for_read(Some((len, revision)), || false),
+            Some((b"FGHI".to_vec(), 1, revision))
         );
 
         rb.push(b"J");
         assert_eq!(
-            rb.take_all_with_revision(),
+            rb.take_for_read(None, || false).unwrap(),
             (b"J".to_vec(), 1, revision + 1)
         );
-        assert_eq!(rb.take_all_with_revision(), (vec![], 1, revision + 1));
+        assert_eq!(
+            rb.take_for_read(None, || false).unwrap(),
+            (vec![], 1, revision + 1)
+        );
     }
 
     #[test]

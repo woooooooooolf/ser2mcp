@@ -134,7 +134,7 @@ impl SerialManager {
         }
 
         let buffer = RingBuf::new(config.buffer_size);
-        let read_error = Arc::new(Mutex::new(None));
+        let read_error = ReaderStatus::default();
         let reader = ReaderThread::start(reader_native, buffer.clone(), read_error.clone())
             .map_err(|e| format!("启动读线程失败: {e}"))?;
         let mut ports = self.ports.lock().unwrap();
@@ -150,64 +150,70 @@ impl SerialManager {
                 buffer,
                 _reader: Some(reader),
                 read_error,
-                last_overflow: Arc::new(Mutex::new(0)),
+                delivery: Default::default(),
                 send: Arc::new(SendState::new()),
                 closing: Arc::new(AtomicUsize::new(0)),
+                interrupt: CancellationToken::new(),
             },
         );
         Ok(())
     }
+}
 
+impl PortRequest<'_> {
     /// 运行时重配置（仅更新传入的项）。
     #[allow(clippy::too_many_arguments)]
     pub async fn configure(
-        &self,
-        port_name: &str,
+        self,
         baudrate: Option<u32>,
         data_bits: Option<DataBits>,
         parity: Option<Parity>,
         stop_bits: Option<StopBits>,
         flow_control: Option<FlowControl>,
         read_timeout_ms: Option<u64>,
-    ) -> Result<(), String> {
-        self.configure_patch(
-            port_name,
-            PortConfigPatch {
-                baudrate,
-                data_bits,
-                parity,
-                stop_bits,
-                flow_control,
-                read_timeout_ms,
-            },
-        )
+    ) -> Result<(), IoError> {
+        self.configure_patch(PortConfigPatch {
+            baudrate,
+            data_bits,
+            parity,
+            stop_bits,
+            flow_control,
+            read_timeout_ms,
+        })
         .await
     }
 
-    pub(crate) async fn configure_patch(
-        &self,
-        port_name: &str,
-        patch: PortConfigPatch,
-    ) -> Result<(), String> {
+    pub(crate) async fn configure_patch(self, patch: PortConfigPatch) -> Result<(), IoError> {
         let (_guard, (port, mut config)) = self
-            .acquire_io(port_name, |active| {
-                (active.port.clone(), active.config.clone())
-            })
+            .acquire(|active| (active.port.clone(), active.config.clone()))
             .await?;
+        self.ensure_writable()?;
         let result = patch.apply(port.lock().unwrap().as_mut(), &mut config);
         // 驱动逐个设置字段，后续失败时仍发布已生效值。io_lock 保证期间连接不会被移除。
-        if let Some(active) = self.ports.lock().unwrap().get_mut(port_name) {
+        if let Some(active) = self.manager.ports.lock().unwrap().get_mut(self.name) {
             active.config = config;
         }
-        result.map_err(|e| format!("{e}，配置可能已部分生效，请用 uart_available 核对"))
+        result.map_err(|e| {
+            IoError::new(
+                "configure",
+                format!("{e}，配置可能已部分生效，请用 uart_available 核对"),
+            )
+        })
     }
+}
 
+impl SerialManager {
     /// 关闭目标连接。如有进行中的文件发送，先请求取消并等待其退出（至多 30 秒）。
     pub async fn close(&self, port_name: &str) -> Result<(), String> {
         let (claim, send) = {
-            let ports = self.ports.lock().unwrap();
-            let active = ports.get(port_name).ok_or_else(|| not_open(port_name))?;
-            active.closing.fetch_add(1, Ordering::SeqCst);
+            let mut ports = self.ports.lock().unwrap();
+            let active = ports
+                .get_mut(port_name)
+                .ok_or_else(|| not_open(port_name))?;
+            if active.closing.fetch_add(1, Ordering::SeqCst) == 0 {
+                // 即使 close 自身被取消，已经中止的旧请求也不能重新生效。
+                std::mem::take(&mut active.interrupt).cancel();
+            }
             (CloseClaim(active.closing.clone()), active.send.clone())
         };
         if send.is_active() {

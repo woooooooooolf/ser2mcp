@@ -48,139 +48,69 @@ async fn e2e_tool_registration_and_errors() {
         "工具清单不完整"
     );
 
-    // 每个工具的完整字段集合：与 SKILL 参数表保持同一契约，防止相似工具之间
-    // 误继承参数（如把 read 的 idle_ms/max_bytes 传给 expect）。
-    let expected_fields: &[(&str, &[&str])] = &[
-        ("uart_list_ports", &[]),
-        (
-            "uart_open",
-            &[
-                "baudrate",
-                "buffer_size",
-                "data_bits",
-                "discard_on_open",
-                "flow_control",
-                "parity",
-                "port",
-                "read_timeout_ms",
-                "stop_bits",
-            ],
-        ),
-        (
-            "uart_configure",
-            &[
-                "baudrate",
-                "data_bits",
-                "flow_control",
-                "parity",
-                "port",
-                "read_timeout_ms",
-                "stop_bits",
-            ],
-        ),
-        ("uart_write", &["data", "mode", "newline", "port"]),
-        (
-            "uart_read",
-            &["idle_ms", "max_bytes", "port", "read_mode", "timeout_ms"],
-        ),
-        (
-            "uart_exchange",
-            &[
-                "data",
-                "idle_ms",
-                "max_bytes",
-                "mode",
-                "newline",
-                "port",
-                "read_mode",
-                "timeout_ms",
-            ],
-        ),
-        (
-            "uart_expect",
-            &[
-                "consume",
-                "data",
-                "ignore_ansi",
-                "match_scope",
-                "mode",
-                "newline",
-                "pattern",
-                "pattern_mode",
-                "port",
-                "read_mode",
-                "timeout_ms",
-            ],
-        ),
-        (
-            "uart_expect_send",
-            &[
-                "consume",
-                "ignore_ansi",
-                "match_scope",
-                "newline",
-                "pattern",
-                "pattern_mode",
-                "port",
-                "read_mode",
-                "reply",
-                "reply_mode",
-                "timeout_ms",
-            ],
-        ),
-        ("uart_available", &["port"]),
-        ("uart_clear", &["port"]),
-        ("uart_close", &["port"]),
-        (
-            "uart_send_estimate",
-            &["baudrate", "chunk_size", "gap_ms", "mode", "path"],
-        ),
-        (
-            "uart_send_file",
-            &[
-                "chunk_size",
-                "gap_ms",
-                "max_duration_ms",
-                "mode",
-                "path",
-                "port",
-            ],
-        ),
-        ("uart_send_cancel", &["port"]),
-    ];
-    for (name, expected) in expected_fields {
-        let tool = tools
-            .tools
-            .iter()
-            .find(|tool| tool.name == *name)
-            .unwrap_or_else(|| panic!("缺少 {name}"));
-        let mut actual: Vec<&str> = tool
-            .input_schema
-            .get("properties")
-            .and_then(|value| value.as_object())
-            .map(|properties| properties.keys().map(String::as_str).collect())
-            .unwrap_or_default();
-        actual.sort_unstable();
-        assert_eq!(actual, *expected, "{name} 参数字段与完整契约不一致");
-        let required: &[&str] = match *name {
-            "uart_list_ports" => &[],
-            "uart_send_estimate" => &["path"],
-            "uart_send_file" => &["path", "port"],
-            "uart_write" | "uart_exchange" => &["data", "port"],
-            "uart_expect" => &["pattern", "port"],
-            "uart_expect_send" => &["pattern", "port", "reply"],
-            _ => &["port"],
-        };
-        let mut actual_required: Vec<_> = tool
-            .input_schema
-            .get("required")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        actual_required.sort_unstable();
-        assert_eq!(actual_required, required, "{name} 必填参数不一致");
+    // 直接比较仓库交付的两份 SKILL 和子进程实际公布的 Schema，避免另抄一份参数表。
+    let mut documented = std::collections::BTreeSet::new();
+    for skill in [
+        include_str!("../skills/ser2mcp-usage/SKILL.md"),
+        include_str!("../skills/ser2mcp-file-transfer/SKILL.md"),
+    ] {
+        let table = skill
+            .split_once("## 完整参数清单")
+            .unwrap()
+            .1
+            .split("\n## ")
+            .next()
+            .unwrap();
+        for row in table.lines().filter(|line| line.starts_with("| `uart_")) {
+            let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+            assert_eq!(cells.len(), 3, "{row}");
+            let name = cells[0].trim_matches('`');
+            assert!(documented.insert(name), "SKILL 中重复列出 {name}");
+            let schema = &tools
+                .tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("SKILL 包含未注册工具 {name}"))
+                .input_schema;
+            let required: Vec<_> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let optional: Vec<_> = properties
+                .into_iter()
+                .flat_map(|p| p.keys().map(String::as_str))
+                .filter(|k| !required.contains(k))
+                .collect();
+            for (label, cell, mut actual) in
+                [("必填", cells[1], required), ("可选", cells[2], optional)]
+            {
+                let mut fields: Vec<_> = cell.split('`').skip(1).step_by(2).collect();
+                actual.sort_unstable();
+                fields.sort_unstable();
+                assert_eq!(fields, actual, "{name} 的{label}参数与 SKILL 不一致");
+            }
+        }
+    }
+    assert_eq!(documented.len(), tools.tools.len(), "SKILL 有遗漏");
+
+    for name in [
+        "uart_read",
+        "uart_exchange",
+        "uart_expect",
+        "uart_expect_send",
+    ] {
+        let tool = tools.tools.iter().find(|t| t.name == name).unwrap();
+        let size = &tool.input_schema["properties"]["limit_bytes"];
+        assert_eq!(size["minimum"].as_f64(), Some(1.0), "{name} 缺少最小页长");
+        assert_eq!(
+            size["maximum"].as_f64(),
+            Some(1_048_576.0),
+            "{name} 缺少最大页长"
+        );
     }
 
     // 工具应带 description 与参数 schema
@@ -267,6 +197,18 @@ async fn e2e_tool_registration_and_errors() {
             .get("max_duration_ms")
             .is_some(),
         "uart_send_file Schema 应暴露 max_duration_ms"
+    );
+
+    assert_eq!(
+        send_file_tool.input_schema["properties"]["expected_raw_bytes"]["minimum"],
+        0
+    );
+    assert!(
+        send_file_tool
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("expected_raw_bytes")
     );
 
     // 2. uart_list_ports：无硬件也应成功（返回数组，可能为空）
@@ -726,17 +668,22 @@ async fn e2e_send_file_params_and_errors() {
             .contains("未打开")
     );
 
-    // 7. uart_send_file 文件不存在 / 目录 / chunk_size=0 / gap_ms 超上限 / 非法 mode
-    //    → 协议级 invalid_params（文件校验先于端口校验）
+    // 7. 先绑定目标连接，再访问文件。未打开的端口不会触发路径探测。
+    for path in [".", "ser2mcp-does-not-exist.dat"] {
+        let result = call(
+            &client,
+            "uart_send_file",
+            json!({"port":"COM_SER2MCP_NONEXISTENT","path":path,"expected_raw_bytes":0}),
+        )
+        .await
+        .unwrap();
+        assert!(structured_error_of(&result).unwrap().contains("未打开"));
+        let error = result.structured_content.unwrap();
+        assert_eq!(error["stage"], "prepare");
+        assert_eq!(error["written"], 0);
+    }
+    // 静态参数仍在请求绑定前校验。
     for (args, why) in [
-        (
-            json!({"port": "COM_SER2MCP_NONEXISTENT", "path": "Z:\\ser2mcp\\missing.bin"}),
-            "文件不存在",
-        ),
-        (
-            json!({"port": "COM_SER2MCP_NONEXISTENT", "path": "."}),
-            "目录",
-        ),
         (
             json!({"port": "COM_SER2MCP_NONEXISTENT", "path": tmp.path, "chunk_size": 0}),
             "chunk_size=0",
@@ -769,4 +716,39 @@ async fn e2e_send_file_params_and_errors() {
     assert!(r.is_error.unwrap_or(false));
 
     client.cancel().await.expect("关闭客户端失败");
+}
+
+#[tokio::test]
+async fn e2e_page_size_and_cursor_validation_precede_side_effects() {
+    let client = connect().await.unwrap();
+    for (name, args) in [
+        ("uart_read", json!({})),
+        ("uart_exchange", json!({"data":"41"})),
+        ("uart_expect", json!({"pattern":"41","data":"43"})),
+        ("uart_expect_send", json!({"pattern":"41","reply":"42"})),
+    ] {
+        for size in [0, 1, 1_048_576, 1_048_577] {
+            let mut args = args.clone();
+            args["port"] = json!("CLOSED_MOCK");
+            args["limit_bytes"] = json!(size);
+            let result = call(&client, name, args).await;
+            if (1..=1_048_576).contains(&size) {
+                assert_eq!(
+                    result.unwrap().structured_content.unwrap()["stage"],
+                    "prepare"
+                );
+            } else {
+                assert!(result.unwrap_err().to_string().contains("limit_bytes"));
+            }
+        }
+    }
+    for args in [
+        json!({"port":"CLOSED_MOCK","snapshot_id":"stale"}),
+        json!({"port":"CLOSED_MOCK","offset":0}),
+        json!({"port":"CLOSED_MOCK","snapshot_id":"   ","offset":0}),
+    ] {
+        let result = call(&client, "uart_read", args).await;
+        assert!(result.unwrap_err().to_string().contains("snapshot_id"));
+    }
+    client.cancel().await.unwrap();
 }

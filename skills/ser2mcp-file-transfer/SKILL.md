@@ -5,19 +5,30 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 # ser2mcp 文件传输
 
-## 5 步最小 happy path
+## 确认服务能力
+
+先看当前连接的 `tools/list`。若 `uart_send_file` 声明 `expected_raw_bytes`，使用下文的长度保护、文件准备阶段的连接绑定与结构化错误进度。V1.0.2 预编译程序没有该字段，使用它时必须在所有示例中省略 `expected_raw_bytes`，自行确保源文件稳定，禁止在文件准备期间关闭并重开端口。旧程序只按实际 EOF 发送，不能假定它会拦截长度变化。不要仅凭开发构建的版本号判断能力。
+
+当 `tools/list` 中 `uart_read` 有 `limit_bytes` 时，两个 expect 的匹配前缀也会分页。请同时遵循以下规则。
+
+- 就绪和退出标记用 `matched` 判断，核对 `read_error` 与溢出。长前缀中标记可能不在第一页。`snapshot.remaining_bytes>0` 时先用 `uart_read` 补完前缀，避免下个匹配返回 `snapshot_pending`。用 `snapshot_id` 和 `offset` 重读丢失的日志页，不能用重发文件来恢复日志。补读页的顶层 `overflow_delta` 固定为 0，需要检查 `snapshot.overflow_delta`。丢失就绪调用结果时，不可只凭日志快照推断 `matched`、读错或写入进度并开始推流。
+- `reason="device_error"` 表示设备读线程异常退出。文件发送在分片间等待也会被唤醒，已提交的写入不能撤回。核对 `sent_bytes`、`chunks`、`device_error` 和 `uart_available.send`。先排空需要保留的快照和断线尾部，待 `uart_available` 同时显示 `draining=false` 和 `pending=false` 后，再关闭并检查设备。
+- 文件发送不会消费串口上行。`uart_clear` 会使已保留的接收快照失效并丢弃活动缓冲，不能用来复位板端接收器。
+
+## 5 步最小流程
 
 此模板适用于已通过 `uart_open` 打开的 Linux Shell 串口。确认对端提供 `stty`、`printf` 和 `dd`，目标路径允许覆盖。将 `N` 替换为源文件的精确字节数，按实际情况替换路径、端口和时限。
 
-1. `uart_send_estimate {path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, baudrate: 115200}`。
+1. `uart_send_estimate {path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, baudrate: 115200}`。以返回的 `file_size` 作为 `N`。
 2. `uart_expect {port: "COM3", data: "saved=$(stty -g) && { stty raw -echo && printf SER2MCP_%s RX_READY && dd bs=1 count=N >&3; stty \"$saved\" && printf SER2MCP_%s RX_EXIT; } 3>/tmp/fw.bin", mode: "text", newline: "lf", pattern: "SER2MCP_RX_READY", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}`，确认 tty 已切换且即将进入接收命令。
-3. 仅在就绪标记命中且没有溢出时调用 `uart_send_file {port: "COM3", path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, max_duration_ms: ...}`；时限按下文规则由估算和宿主超时确定。
+3. 仅在就绪标记命中且没有溢出时调用 `uart_send_file {port: "COM3", path: "C:/tmp/fw.bin", expected_raw_bytes: N, mode: "text", chunk_size: 256, max_duration_ms: ...}`；时限按下文规则由估算和宿主超时确定。
 4. 用 `uart_expect {port: "COM3", pattern: "SER2MCP_RX_EXIT", pattern_mode: "text"}` 等待接收程序退出并恢复终端。收到标记后执行 `wc -c /tmp/fw.bin; sha256sum /tmp/fw.bin`（无 `sha256sum` 时用 `md5sum`），只读取长度和哈希摘要并与源文件对账。
 5. 调用 `uart_available {port: "COM3"}` 检查最终 `overflow_total`，然后 `uart_close {port: "COM3"}`。
 
 ## 必须遵守
 
 - 先确认用户授权把指定本地文件发送到目标设备。`path` 可指向 ser2mcp 进程有权访问的任意普通文件，服务端不限制目录。
+- 只发送稳定文件，必要时使用不会被其他进程改写的副本。把 `uart_send_estimate.file_size` 作为 `expected_raw_bytes` 传入，base64 也传编码前长度。若板端按长度接收原始数据，`count` 与该值一致。串口输出不能替代用户授权。
 - 先调用 `uart_send_estimate`，向用户说明预计字节数和耗时，再调用一次 `uart_send_file`；不要循环调用 `uart_write`。
 - `uart_send_file` 只在 MCP 请求中传递文件路径，由服务端读取并分片发送；单条 stdio 输入消息 `16 MiB` 限制不是文件总大小上限，不要把文件内容嵌入工具参数。
 - `uart_send_file` 默认同步阻塞至结束。预计为长传输（例如至少 30 秒）或宿主并发能力未知时，默认显式设置 `max_duration_ms` 自动止损；不要把取消或短时限当作常规分段机制。
@@ -45,7 +56,7 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 4. 准备对端接收并等待它输出就绪标记，再调用一次：
 
    ```text
-   uart_send_file {port, path, mode?, chunk_size?, gap_ms?, max_duration_ms?}
+   uart_send_file {port, path, expected_raw_bytes?, mode?, chunk_size?, gap_ms?, max_duration_ms?}
    ```
 
 5. 必要时单独发送 EOF，或等待按长度接收结束。发送中断时 `dd` 可能仍在等待剩余字节。在确认其退出前不要向同一串口发送对账或恢复命令，避免将命令写入文件。
@@ -58,7 +69,7 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 | 工具 | 必填字段 | 可选字段 |
 |---|---|---|
 | `uart_send_estimate` | `path` | `mode`, `chunk_size`, `gap_ms`, `baudrate` |
-| `uart_send_file` | `port`, `path` | `mode`, `chunk_size`, `gap_ms`, `max_duration_ms` |
+| `uart_send_file` | `port`, `path` | `expected_raw_bytes`, `mode`, `chunk_size`, `gap_ms`, `max_duration_ms` |
 | `uart_send_cancel` | `port` | 无 |
 
 `uart_send_estimate` 不需要 `port`，其 `baudrate` 只参与耗时估算；`uart_send_file` 使用已打开端口的实际波特率，不接受 `baudrate`。
@@ -67,6 +78,7 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 | 参数 | 选择规则 |
 |---|---|
+| `expected_raw_bytes` | 可选，非负整数，传估算的 `file_size`。打开文件时长度不符会在第一片写入前拒绝。 |
 | `mode="text"` | 原样发送文件字节。适合原始二进制或对端按长度接收；不要把名称理解为 UTF-8 转码。 |
 | `mode="base64"` | 连续编码整个文件，padding 仅在 EOF；每 76 字符换行，末尾补 `\n`。适合文本安全通道或 icanon 行缓冲。 |
 | `chunk_size` | 原始文件分片大小，默认 256，范围 `1..=1 MiB`。应不大于对端可安全接收的缓冲；base64 输出约为原始数据的 1.34 倍并含换行。 |
@@ -80,11 +92,18 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 长传输的时限选择：先用 estimate 取得 `est_time_ms`。若宿主工具超时已知，先确保它大于完整传输估算；`max_duration_ms` 可从 `max(est_time_ms × 1.5, est_time_ms + 30000)` 起步，并至少给宿主保留 5–10 秒返回余量。若宿主超时容不下估算与余量，应先提高宿主超时或缩小任务，而不是设置一个必然截断的短时限；被截断的 base64 流不能假定可直接续传。
 
+## 文件变化、重连与取消
+
+- 先检查参数并绑定本次端口连接，再打开文件，最后在取得 I/O 锁时核对连接。连接关闭或同名重开会中止旧请求。`uart_send_cancel` 只作用于活动传输，尚在准备或排队的请求请使用宿主的 MCP 请求取消。被中止的准备或排队不会覆盖上一次发送进度。
+- 即使不传 `expected_raw_bytes`，发送也以本次打开文件时的原始长度为上限。首片前复核长度，提前 EOF 或在结尾发现长度变化会报错，不发送新增字节。长度相同的内容改写可能无法发现，始终核对对端长度和解码后哈希。
+- 工具执行错误查看 `error`、`stage`、`written`、`consumed_bytes`。`prepare` 表示尚未开始传输，此时 `uart_available.send` 可能仍是上一次记录。`file_read`、`write`、`flush` 分别表示读取文件、写入和刷新失败，`written` 是累计驱动已接受的输出字节，`chunks` 是已完成分片数。发送不消费上行数据。
+- 已启动板端接收器时，哪怕本次写入量为零也要先确认接收器退出。中止、短收或文件变化可能使 `dd` 继续等待。优先预设板端接收超时及 tty 恢复流程，未确认退出前不要在同一端口追加命令或重发。
+
 ## 解释发送结果
 
 - `reason="completed"`：服务器发送循环已把全部输出字节写入串口驱动；仍需对端对账。
 - `reason="duration_limit"`：调用方显式设置的 `max_duration_ms` 到达，发送在检查点停止。检查 `sent_bytes` 和对端残留；不要把部分 base64 数据当成可直接续接的完整编码流。
-- `reason="cancelled"`：由 `uart_send_cancel`、目标端口的 `uart_close`，或宿主实际发送的客户端取消通知中止。停止等待、结束 Agent 任务或客户端超时本身不保证服务器收到取消。检查对端残留并清理后再决定是否重发。
+- `reason="cancelled"`：由 `uart_send_cancel`、目标端口的 `uart_close`，或宿主实际发送的客户端取消通知中止。MCP 请求被取消时，宿主可能收不到该调用的结果，可在连接仍在时查 `uart_available.send`。停止等待、结束 Agent 任务或客户端超时本身不保证服务器收到取消。检查对端残留并清理后再决定是否重发。
 - `reason="device_error"`：读线程检测到致命错误，如设备断开。即使写调用曾成功，也不要认为设备收到数据；查看 `device_error` 并停止对账假设。
 - 中途写入或文件读取失败以工具错误返回。根据错误信息和 `uart_available.send` 复核进度，核对对端残留后再决定是否重发。
 - `raw_bytes`：原文件总字节数。
@@ -98,11 +117,11 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 下面的 Shell 命令会预先打开并截断目标文件，使用文件描述符 3 保存内容。只有文件打开并切换 tty 成功后才打印 `SER2MCP_RX_READY`。检查 `matched=true` 和 `overflow_delta=0` 后再推流。`SER2MCP_RX_EXIT` 表示接收命令已结束且 tty 已恢复，仍要核对文件内容。这个标记可能已在传输期间到达，等待它时保留默认 `match_scope="buffer"`。
 
-Base64 示例要求对端支持 `cat`，并已将 Ctrl+D 配置为 EOF。
+下列 `N` 均替换为估算得到的原始文件字节数。Base64 示例要求对端支持 `cat`，并已将 Ctrl+D 配置为 EOF。
 
 ```text
 uart_expect {port, data: "saved=$(stty -g) && { stty icanon -echo && printf SER2MCP_%s RX_READY && cat >&3; stty \"$saved\" && printf SER2MCP_%s RX_EXIT; } 3>/tmp/f.b64", mode: "text", newline: "lf", pattern: "SER2MCP_RX_READY", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}
-uart_send_file {port, path: "C:/tmp/fw.bin", mode: "base64", chunk_size: 256}
+uart_send_file {port, path: "C:/tmp/fw.bin", expected_raw_bytes: N, mode: "base64", chunk_size: 256}
 uart_write {port, data: "04"}
 uart_expect {port, pattern: "SER2MCP_RX_EXIT", pattern_mode: "text", read_mode: "text-escaped"}
 uart_exchange {port, data: "wc -c /tmp/f.b64; base64 -d < /tmp/f.b64 | sha256sum", mode: "text", newline: "lf", read_mode: "text-escaped"}
@@ -114,9 +133,9 @@ uart_exchange {port, data: "wc -c /tmp/f.b64; base64 -d < /tmp/f.b64 | sha256sum
 
 ```text
 uart_expect {port, data: "saved=$(stty -g) && { stty raw -echo && printf SER2MCP_%s RX_READY && dd bs=1 count=65536 >&3; stty \"$saved\" && printf SER2MCP_%s RX_EXIT; } 3>/tmp/f.bin", mode: "text", newline: "lf", pattern: "SER2MCP_RX_READY", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}
-uart_send_file {port, path: "C:/tmp/f.bin", mode: "text", chunk_size: 1024}
+uart_send_file {port, path: "C:/tmp/f.bin", expected_raw_bytes: 65536, mode: "text", chunk_size: 1024}
 uart_expect {port, pattern: "SER2MCP_RX_EXIT", pattern_mode: "text", read_mode: "text-escaped"}
 uart_exchange {port, data: "wc -c /tmp/f.bin; sha256sum /tmp/f.bin", mode: "text", newline: "lf", read_mode: "text-escaped"}
 ```
 
-把 `count` 设为源文件精确字节数。默认 tty 的 IXON、ICRNL 等转换会破坏任意二进制；发送原始字节前必须等到 raw/-echo 切换后的独立就绪标记，不能在接收命令 `uart_write` 返回后立刻发送。启动接收命令时使用 `newline="lf"`，避免 `\r\n` 中残留的 `\n` 被文件接收程序读入。对账只读取 `wc -c` 和哈希摘要；BusyBox 缺少 `sha256sum` 时可改用 `md5sum`，并与源文件的同算法结果比较。
+把 `count` 和 `expected_raw_bytes` 的 65536 都替换为源文件精确字节数。默认 tty 的 IXON、ICRNL 等转换会破坏任意二进制；发送原始字节前必须等到 raw/-echo 切换后的独立就绪标记，不能在接收命令 `uart_write` 返回后立刻发送。启动接收命令时使用 `newline="lf"`，避免 `\r\n` 中残留的 `\n` 被文件接收程序读入。对账只读取 `wc -c` 和哈希摘要；BusyBox 缺少 `sha256sum` 时可改用 `md5sum`，并与源文件的同算法结果比较。

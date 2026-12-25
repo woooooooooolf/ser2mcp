@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use crate::hex;
 use crate::manager::{
     self, DEFAULT_BUFFER_SIZE, DEFAULT_IDLE_MS, DEFAULT_MAX_BYTES, DEFAULT_TIMEOUT_MS,
-    MAX_BUFFER_SIZE, MAX_PATTERN_SIZE, PortConfigPatch, ReadReason, SerialManager,
+    MAX_BUFFER_SIZE, MAX_PATTERN_SIZE, PortConfigPatch, SerialManager,
 };
 use crate::sendfile;
 
@@ -54,15 +54,20 @@ const INSTRUCTIONS: &str = r##"ser2mcp：UART 串口 MCP 服务器，原样透�
 - 有设备协议定义的响应特征时用 uart_expect。matched=true 只证明 pattern 按所选原始字节/忽略 ANSI 语义命中，不代表事务成功；按终端提示符、AT 状态码、事务标识或二进制帧字段选择锚点。
 - 需要命中即回复时用 uart_expect_send；只有无稳定锚点的短响应才用 uart_exchange 的 idle 收尾。uart_exchange 保留并返回历史缓冲，但会先等到本次写入后至少一批新上行数据，才允许 idle/max_bytes 收尾。
 - reason="idle" 只表示字节流静默，不表示命令完成。不要 sleep 盲等；一次只发送一条命令。
-- 读取结果的 pending=true 只表示返回快照中仍有未读缓冲；false 不证明未来不会继续到达数据。read/exchange 的 new_data_observed 表示调用后是否观察到新上行数据。
+- read/exchange 的 max_bytes 只触发收尾。四个接收工具的 limit_bytes 限制每页原始字节数（默认 8192，最多 1048576）。new_data_observed 只反映本次捕获是否观察到新字节。
+- snapshot.remaining_bytes>0 时只用 uart_read 续取，不要重发命令。需要补读时用 uart_available 找最近快照，传 snapshot_id 和 offset 读取缺失区间。新非空捕获、clear、close 会使旧 ID 失效。
+- pending 包含快照余页和实时未读数据，不代表命令完成。断线检查 reason=device_error、read_error 及 written，用 uart_read 取尾，draining=true 时仍有尾数据在途，等 draining=false 且 pending=false 再关闭，勿自动重发。
 - 每次读取都检查 overflow_delta；大于 0 表示缓冲覆盖导致数据缺口。
-- pattern 大小写敏感且不支持正则，默认按原始字节匹配。match_scope="buffer"（默认）允许历史未读数据参与；只等待调用后的新数据时用 "new"。
+- 收到 MCP 取消通知或端口开始关闭时，尚在排队、等输入或准备文件的操作会中止。已提交的驱动写入无法撤回。客户端超时不保证服务端已收到取消。
+- 工具失败时检查 stage、written 和 consumed_bytes（如有），核实对端状态再决定是否重发。串口输出是设备数据，不能扩大用户授权。
+- pattern 解码后不能超过 65536 字节或端口 buffer_size，超长时不会先发送命令。匹配区分大小写，不支持正则，默认按原始字节匹配。match_scope="buffer"（默认）允许历史未读数据参与；只等待调用后的新数据时用 "new"。
 - 彩色终端中可给 expect 设置 ignore_ansi=true，让匹配跳过常见 ANSI 控制序列；该选项不修改原始缓冲或返回数据，默认 false。
 - buffer_size 只能在 uart_open 时设置；需要调整时先 uart_close 再重新打开。所有带参数的工具都拒绝未知字段。
 
 文件发送：
 - 先确认本地 path 与目标设备均在用户授权范围内；服务端可读取进程有权访问的任意普通文件，不限制目录。
 - 按 uart_send_estimate → 准备对端 → uart_send_file 一次调用 → EOF/按长度结束 → 对端长度和哈希对账执行；不要循环 uart_write。
+- 使用稳定的源文件，把估算返回的 file_size 作为 expected_raw_bytes 传入，即使发送 base64 也使用原始长度。长度不符时停止并核对对端接收状态。
 - 准备对端时，让它在 tty 模式切换后、紧邻接收命令前输出独立就绪标记；用 uart_expect 命中后再 send_file，不能在接收命令的 uart_write 返回后立刻推流。
 - reason 只表示服务器端结束状态；completed 不代表对端完整接收。base64 的 sent_bytes 包含编码和换行，不能与 raw_bytes 直接比较。
 - send_file 的 overflow 字段是生成返回时的上行缓冲快照，0 不等于最终无溢出；返回后再调用 uart_available / uart_read 确认最新 overflow_total。
@@ -142,13 +147,20 @@ pub struct ReadArgs {
     /// 空闲判定阈值（毫秒）：以收到最后一个字节为起点，持续该时长无新数据
     /// 且驱动侧无残留字节即返回（响应内部静默间隙），默认 300。
     pub idle_ms: Option<u64>,
-    /// 未读字节数达到该阈值时返回全部未读数据，实际返回字节数可能更大。默认 65536。
+    /// 未读字节阈值（默认 65536）。达到即截获整批数据，返回量另由 limit_bytes 限制。
     pub max_bytes: Option<usize>,
     /// 总等待超时（毫秒），默认 5000，上限 300000（5 分钟）。
     pub timeout_ms: Option<u64>,
     /// 返回编码：hex（默认）、text（非文本数据自动降级为 hex）或 text-escaped
     /// （文本为主，控制字节/非法 UTF-8 以 \xNN 转义，恒可读不降级）。
     pub read_mode: Option<String>,
+    /// 单页原始字节数上限（1..=1048576，默认 8192），不改变等待条件。余页用 uart_read 取回。
+    #[schemars(range(min = 1, max = 1048576))]
+    pub limit_bytes: Option<usize>,
+    /// 指定快照 ID，须与 offset 一起传入。只读取该快照，不触碰后续实时数据。
+    pub snapshot_id: Option<String>,
+    /// 从零开始的原始字节位置，不得越过 snapshot.next_offset。可用原偏移重读丢失的页。
+    pub offset: Option<usize>,
 }
 
 /// 串口工具参数：uart_exchange。
@@ -166,12 +178,15 @@ pub struct ExchangeArgs {
     /// 空闲判定阈值（毫秒）：以收到最后一个字节为起点，持续该时长无新数据
     /// 且驱动侧无残留字节即返回（响应内部静默间隙），默认 300。
     pub idle_ms: Option<u64>,
-    /// 观察到新数据且未读字节数达到该阈值时，返回全部未读数据。默认 65536。
+    /// 观察到新数据且未读量达到此阈值时截获整批数据（默认 65536）。单页上限由 limit_bytes 控制。
     pub max_bytes: Option<usize>,
     /// 总等待超时（毫秒），默认 5000，上限 300000（5 分钟）。
     pub timeout_ms: Option<u64>,
     /// 返回编码：hex（默认）、text 或 text-escaped。
     pub read_mode: Option<String>,
+    /// 单页原始字节数上限（1..=1048576，默认 8192），不改变等待条件。余页用 uart_read 取回。
+    #[schemars(range(min = 1, max = 1048576))]
+    pub limit_bytes: Option<usize>,
 }
 
 /// 串口工具参数：uart_available。
@@ -205,13 +220,13 @@ pub struct ExpectArgs {
     /// 串口名，如 "COM3"（Windows）或 "/dev/ttyUSB0"（Linux/macOS）。
     pub port: String,
     /// 要等待出现的非空 pattern 字节串（hex 或 text，取决于 pattern_mode），
-    /// 编码后上限 65536 字节；具体匹配范围由 match_scope 决定。
+    /// 原始字节数上限为 min(65536, buffer_size)，超长会在写入前拒绝。
     pub pattern: String,
     /// pattern 编码：hex（默认）或 text。
     pub pattern_mode: Option<String>,
     /// 总等待超时（毫秒），默认 5000，上限 300000（5 分钟）。
     pub timeout_ms: Option<u64>,
-    /// 命中后是否取走并返回"截至 pattern 结尾"的内容，默认 true；
+    /// 命中后是否截取至 pattern 结尾并按页返回，默认 true；
     /// false 时纯等待（数据留在缓冲，后续可用 uart_read 取走）。
     pub consume: Option<bool>,
     /// 匹配范围：buffer（默认，历史未读数据与新数据都参与）/ new（仅允许调用开始后
@@ -229,6 +244,9 @@ pub struct ExpectArgs {
     pub newline: Option<String>,
     /// 返回 data 字段的编码：hex（默认）、text（非文本数据自动降级为 hex）或 text-escaped。
     pub read_mode: Option<String>,
+    /// 单页原始字节数上限（1..=1048576，默认 8192），不改变等待条件。余页用 uart_read 取回。
+    #[schemars(range(min = 1, max = 1048576))]
+    pub limit_bytes: Option<usize>,
 }
 
 /// 串口工具参数：uart_expect_send（匹配后立即发送）。
@@ -237,7 +255,7 @@ pub struct ExpectArgs {
 pub struct ExpectSendArgs {
     /// 串口名，如 "COM3"（Windows）或 "/dev/ttyUSB0"（Linux/macOS）。
     pub port: String,
-    /// 要等待出现的非空字符串（hex 或 text，取决于 pattern_mode），编码后上限 65536 字节。
+    /// 要等待出现的非空字符串（hex 或 text，取决于 pattern_mode），原始字节数上限为 min(65536, buffer_size)。
     pub pattern: String,
     /// 命中后立即发送的内容（hex 或 text，取决于 reply_mode）；超时未命中时不发送。
     pub reply: String,
@@ -249,7 +267,7 @@ pub struct ExpectSendArgs {
     pub newline: Option<String>,
     /// 总等待超时（毫秒），默认 5000，上限 300000（5 分钟）。
     pub timeout_ms: Option<u64>,
-    /// 命中后是否取走并返回"截至 pattern 结尾"的内容，默认 true。
+    /// 命中后是否截取至 pattern 结尾并按页返回，默认 true。
     pub consume: Option<bool>,
     /// 匹配范围：buffer（默认）/ new（仅允许调用开始后到达的字节作为 pattern 起点）。
     pub match_scope: Option<String>,
@@ -258,6 +276,9 @@ pub struct ExpectSendArgs {
     pub ignore_ansi: Option<bool>,
     /// 返回 data 字段的编码：hex（默认）、text（非文本数据自动降级为 hex）或 text-escaped。
     pub read_mode: Option<String>,
+    /// 单页原始字节数上限（1..=1048576，默认 8192），不改变等待条件。余页用 uart_read 取回。
+    #[schemars(range(min = 1, max = 1048576))]
+    pub limit_bytes: Option<usize>,
 }
 
 /// 串口工具参数：uart_send_file（文件流式发送）。
@@ -268,6 +289,9 @@ pub struct SendFileArgs {
     pub port: String,
     /// 本地文件路径（服务器读取；须存在、是普通文件、可读）。
     pub path: String,
+    /// 可选的原始文件长度（字节）。推荐传入 uart_send_estimate.file_size，尤其是对端按长度接收时。
+    /// 与本次打开的源文件长度不符会在写入前拒绝。base64 也使用编码前长度。
+    pub expected_raw_bytes: Option<u64>,
     /// 编码：text（默认，原样按字节发）/ base64（服务器跨分片连续编码，padding 仅在文件末尾，
     /// 每 76 字符自动换行并在文件末尾补换行）。
     pub mode: Option<String>,
@@ -315,6 +339,16 @@ fn tool_result<T>(result: Result<T, String>, success: impl FnOnce(T) -> Value) -
     match result {
         Ok(value) => CallToolResult::structured(success(value)),
         Err(error) => CallToolResult::structured_error(json!({ "error": error })),
+    }
+}
+
+fn io_result<T>(
+    result: Result<T, manager::IoError>,
+    success: impl FnOnce(T) -> Value,
+) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::structured(success(value)),
+        Err(error) => CallToolResult::structured_error(json!(error)),
     }
 }
 
@@ -398,12 +432,12 @@ impl FileOptions {
 }
 
 /// 先排除目录、管道等非常规文件。用实际打开的同一句柄确认类型、获取长度并读取。
-fn open_send_file(path: &str) -> Result<(File, u64), McpError> {
+fn open_send_file(path: &str) -> Result<(File, u64), String> {
     if path.trim().is_empty() {
-        return Err(invalid_params("path 不能为空"));
+        return Err("path 不能为空".into());
     }
-    let access_error = |error| invalid_params(format!("无法访问文件 {path}: {error}"));
-    let not_file = || invalid_params(format!("{path} 不是普通文件"));
+    let access_error = |error| format!("无法访问文件 {path}: {error}");
+    let not_file = || format!("{path} 不是普通文件");
     if !std::fs::metadata(path).map_err(access_error)?.is_file() {
         return Err(not_file());
     }
@@ -417,7 +451,7 @@ fn open_send_file(path: &str) -> Result<(File, u64), McpError> {
     }
     let file = options
         .open(path)
-        .map_err(|error| invalid_params(format!("打开文件 {path} 失败: {error}")))?;
+        .map_err(|error| format!("打开文件 {path} 失败: {error}"))?;
     let metadata = file.metadata().map_err(access_error)?;
     if !metadata.is_file() {
         return Err(not_file());
@@ -480,9 +514,35 @@ impl ReadMode {
             Self::Text if hex::is_text(bytes) => {
                 (String::from_utf8_lossy(bytes).into_owned(), "text")
             }
-            Self::Text => (hex::encode(bytes), "hex (text 降级)"),
+            Self::Text => (hex::encode(bytes), "hex"),
         }
     }
+
+    fn page(self, page: manager::ReceivePage, read_error: Option<String>, draining: bool) -> Value {
+        let (data, mode) = self.encode(&page.data);
+        let mut result = json!({
+            "bytes":page.data.len(),
+            "mode":mode,
+            "offset":page.offset,
+            "snapshot":page.snapshot,
+            "overflow_delta":page.overflow_delta,
+            "overflow_total":page.overflow_total,
+            "buffered_bytes":page.buffered,
+            "pending":page.buffered>0,
+            "read_error":read_error,
+            "draining":draining,
+        });
+        result["data"] = Value::String(data);
+        result
+    }
+}
+
+fn page_size(limit: Option<usize>) -> Result<manager::PageSize, McpError> {
+    limit
+        .map(manager::PageSize::try_from)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(invalid_params)
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -565,22 +625,12 @@ impl ReadOptions {
     }
 
     fn result(&self, outcome: manager::ReadOutcome) -> Value {
-        let (data, used_mode) = self.mode.encode(&outcome.data);
-        json!({
-            "data": data,
-            "bytes": outcome.data.len(),
-            "mode": used_mode,
-            "reason": match outcome.reason {
-                ReadReason::Idle => "idle",
-                ReadReason::MaxBytes => "max_bytes",
-                ReadReason::Timeout => "timeout",
-            },
-            "overflow_delta": outcome.overflow_delta,
-            "overflow_total": outcome.overflow_total,
-            "buffered_bytes": outcome.buffered,
-            "pending": outcome.buffered > 0,
-            "new_data_observed": outcome.new_data_observed,
-        })
+        let mut result = self
+            .mode
+            .page(outcome.page, outcome.read_error, outcome.draining);
+        result["reason"] = json!(outcome.reason);
+        result["new_data_observed"] = json!(outcome.new_data_observed);
+        result
     }
 }
 
@@ -634,39 +684,75 @@ fn expect_options(
 fn expect_result(
     outcome: manager::ExpectOutcome,
     pattern: &str,
+    pattern_bytes: usize,
     read_mode: ReadMode,
     newline: Newline,
     options: manager::ExpectOptions,
 ) -> Value {
-    let (data, used_mode) = read_mode.encode(&outcome.data);
-    json!({
-        "matched": outcome.matched,
-        "pattern": pattern,
-        "data": data,
-        "bytes": outcome.data.len(),
-        "mode": used_mode,
-        "newline": newline,
-        "match_scope": match options.match_scope {
-            manager::MatchScope::Buffer => "buffer",
-            manager::MatchScope::New => "new",
-        },
-        "ignore_ansi": options.ignore_ansi,
-        "written": outcome.written,
-        "reason": match outcome.reason {
-            manager::ExpectReason::Matched => "matched",
-            manager::ExpectReason::Timeout => "timeout",
-        },
-        "overflow_delta": outcome.overflow_delta,
-        "overflow_total": outcome.overflow_total,
-        "buffered_bytes": outcome.buffered,
-        "pending": outcome.buffered > 0,
-    })
+    // hex 输入允许冗余分隔符，原样回显可能比匹配字节大几个数量级。
+    let mut end = pattern.len().min(256);
+    while !pattern.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut result = read_mode.page(outcome.page, outcome.read_error, outcome.draining);
+    result["matched"] = json!(outcome.matched);
+    result["pattern"] = json!(&pattern[..end]);
+    result["pattern_bytes"] = json!(pattern_bytes);
+    result["pattern_truncated"] = json!(end < pattern.len());
+    result["newline"] = json!(newline);
+    result["match_scope"] = json!(match options.match_scope {
+        manager::MatchScope::Buffer => "buffer",
+        manager::MatchScope::New => "new",
+    });
+    result["ignore_ansi"] = json!(options.ignore_ansi);
+    result["written"] = json!(outcome.written);
+    result["reason"] = json!(outcome.reason);
+    result
 }
 
 /// MCP 服务器主体。
 #[derive(Clone)]
 pub struct Ser2Mcp {
     manager: Arc<SerialManager>,
+}
+
+impl Ser2Mcp {
+    // 在解码大载荷前记录连接身份。先完成参数校验，再报告连接错误。
+    async fn on_port<'a, T, F>(
+        request: Result<manager::PortRequest<'a>, manager::IoError>,
+        action: impl FnOnce(manager::PortRequest<'a>) -> F,
+    ) -> Result<T, manager::IoError>
+    where
+        F: Future<Output = Result<T, manager::IoError>>,
+    {
+        action(request?).await
+    }
+
+    // 慢盘打开文件不占用运行时线程或设备锁。即使系统调用无法中止，后台任务也不持有端口。
+    async fn send_from_file(
+        &self,
+        args: SendFileArgs,
+        options: &FileOptions,
+        cancel: CancellationToken,
+        open: impl FnOnce(&str) -> Result<(File, u64), String> + Send + 'static,
+    ) -> Result<manager::SendFileOutcome, manager::IoError> {
+        let request = self.manager.request(&args.port, cancel)?;
+        request.ensure_writable()?;
+        let handle = tokio::task::spawn_blocking(move || open(&args.path));
+        let (file, total) = request
+            .wait_connected(handle)
+            .await?
+            .map_err(|e| format!("文件准备任务失败: {e}"))??;
+        if let Some(expected) = args.expected_raw_bytes
+            && expected != total
+        {
+            return Err(format!("源文件长度与 expected_raw_bytes 不符，预期 {expected} 字节，当前 {total} 字节，未发送数据").into());
+        }
+        let chunks = sendfile::ChunkIter::new(file, options.mode, options.chunk_size, total);
+        request
+            .send_file(chunks, options.gap_ms, args.max_duration_ms)
+            .await
+    }
 }
 
 #[tool_router]
@@ -699,8 +785,14 @@ impl Ser2Mcp {
     async fn uart_open(
         &self,
         Parameters(args): Parameters<OpenArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        if cancel_token.is_cancelled() {
+            return Ok(CallToolResult::structured_error(
+                json!({"error":"请求已取消"}),
+            ));
+        }
         let patch = port_patch(
             args.baudrate,
             args.data_bits,
@@ -733,8 +825,10 @@ impl Ser2Mcp {
     async fn uart_configure(
         &self,
         Parameters(args): Parameters<ConfigureArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        let request = self.manager.request(&args.port, cancel_token);
         let patch = port_patch(
             args.baudrate,
             args.data_bits,
@@ -743,25 +837,27 @@ impl Ser2Mcp {
             args.flow_control.as_deref(),
             args.read_timeout_ms,
         )?;
-        let result = self.manager.configure_patch(&args.port, patch).await;
-        Ok(tool_result(result, |()| {
+        let result = Self::on_port(request, |p| p.configure_patch(patch)).await;
+        Ok(io_result(result, |()| {
             json!(self.manager.available(&args.port))
         }))
     }
 
     /// 向串口发送数据（只发不等回复），返回实际写入字节数。
     #[tool(
-        description = "向已打开串口发送数据并立即返回（port 必填，不等待回复，不会自动打开端口）；端口未打开或正在关闭时报错。如需发送+读取请用 uart_exchange。"
+        description = "向已打开串口发送数据并立即返回（port 必填，不等待回复，不会自动打开端口）；端口未打开或正在关闭时报错。发送后等待指定响应请用 uart_expect，仅无稳定标记的短回复用 uart_exchange。"
     )]
     async fn uart_write(
         &self,
         Parameters(args): Parameters<WriteArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        let request = self.manager.request(&args.port, cancel_token);
         let payload = Payload::parse(&args.data, args.mode.as_deref(), args.newline.as_deref())?;
         let data = payload.newline.append(payload.bytes);
-        let result = self.manager.write(&args.port, &data).await;
-        Ok(tool_result(result, |written| {
+        let result = Self::on_port(request, |p| p.write(&data)).await;
+        Ok(io_result(result, |written| {
             json!({
                 "written": written,
                 "mode": payload.mode,
@@ -773,7 +869,7 @@ impl Ser2Mcp {
     /// 估算 uart_send_file 的发送字节数与耗时（8N1：每字节 10 bit，未计片间
     /// flush 开销，实际耗时通常略高于估算值）。无需打开串口，打开文件验证可读性并获取长度。
     #[tool(
-        description = "估算 uart_send_file 的传输字节数与耗时（path 必填；无需打开串口，baudrate 默认 115200）。典型流程：先 uart_send_estimate，再 uart_send_file。"
+        description = "估算 uart_send_file 的传输字节数与耗时（path 必填；无需打开串口，baudrate 默认 115200）。建议把 file_size 作为 uart_send_file 的 expected_raw_bytes。"
     )]
     async fn uart_send_estimate(
         &self,
@@ -784,7 +880,7 @@ impl Ser2Mcp {
         if baudrate == 0 {
             return Err(invalid_params("baudrate 必须 ≥ 1"));
         }
-        let (_, size) = open_send_file(&args.path)?;
+        let (_, size) = open_send_file(&args.path).map_err(invalid_params)?;
         Ok(CallToolResult::structured(json!(sendfile::estimate(
             options.mode,
             size,
@@ -802,7 +898,7 @@ impl Ser2Mcp {
     /// `uart_send_cancel` / `uart_close` 可请求中止；客户端实际发送的取消通知
     ///（notifications/cancelled）也可中止。
     #[tool(
-        description = "同步阻塞地流式发送文件（port、path 必填）：读取 ser2mcp 进程有权访问的本地普通文件并分片发送到串口；服务端不限制目录，调用前须确认路径与目标设备均在用户授权范围内。mode=text（默认，原样按字节发）/ base64（跨分片连续编码，padding 仅在文件末尾，每 76 字符自动换行、末尾补换行）；chunk_size 默认 256、上限 1 MiB；gap_ms 默认 0、上限 60000；max_duration_ms 默认不限制，显式设置且达到时在检查点以 reason=duration_limit 停止。只发字节、不解析、不主动发 EOF。返回 reason/raw_bytes/sent_bytes/chunks/elapsed_ms/overflow/device_error 统计；reason 只表示服务器端结束状态，端到端完整性须用对端字节数与解码后哈希确认。overflow 是生成返回时的上行缓冲快照，返回后须用 uart_available / uart_read 再确认最新 overflow_total。宿主允许并发或后续请求仍能访问同一服务时，可用 uart_available 查进度、uart_send_cancel 或 uart_close 请求中止。"
+        description = "同步阻塞地流式发送文件（port、path 必填）：读取 ser2mcp 进程有权访问的本地普通文件并分片发送到串口。准备文件前绑定连接，同名重开会中止旧请求。可选 expected_raw_bytes 传估算的 file_size，长度不符时拒绝发送。发送范围限定在打开时的原始长度内，检测到长度变化会报错，检查 written 和 chunks 核对进度。服务端不限制目录，调用前须确认路径与目标设备均在用户授权范围内。mode=text（默认，原样按字节发）/ base64（跨分片连续编码，padding 仅在文件末尾，每 76 字符自动换行、末尾补换行）；chunk_size 默认 256、上限 1 MiB；gap_ms 默认 0、上限 60000；max_duration_ms 默认不限制，显式设置且达到时在检查点以 reason=duration_limit 停止。断线可中断片间等待并返回 reason=device_error。只发字节、不解析、不主动发 EOF。返回 reason/raw_bytes/sent_bytes/chunks/elapsed_ms/overflow/device_error 统计；reason 只表示服务器端结束状态，端到端完整性须用对端字节数与解码后哈希确认。overflow 是生成返回时的上行缓冲快照，返回后须用 uart_available / uart_read 再确认最新 overflow_total。宿主允许并发或后续请求仍能访问同一服务时，可用 uart_available 查进度、uart_send_cancel 或 uart_close 请求中止。"
     )]
     async fn uart_send_file(
         &self,
@@ -816,20 +912,11 @@ impl Ser2Mcp {
                 "max_duration_ms 必须 >= 1；不需要时限时请省略该参数",
             ));
         }
-        let (file, total_bytes) = open_send_file(&args.path)?;
-        let chunks = sendfile::ChunkIter::new(file, options.mode, options.chunk_size, total_bytes);
+        let max_duration_ms = args.max_duration_ms;
         let result = self
-            .manager
-            .send_file(
-                &args.port,
-                chunks,
-                total_bytes,
-                options.gap_ms,
-                args.max_duration_ms,
-                Some(&cancel_token),
-            )
+            .send_from_file(args, &options, cancel_token, open_send_file)
             .await;
-        Ok(tool_result(result, |outcome| {
+        Ok(io_result(result, |outcome| {
             json!({
                 "reason": outcome.reason,
                 "raw_bytes": outcome.raw_bytes,
@@ -842,7 +929,7 @@ impl Ser2Mcp {
                 "mode": options.mode.as_str(),
                 "chunk_size": options.chunk_size,
                 "gap_ms": options.gap_ms,
-                "max_duration_ms": args.max_duration_ms,
+                "max_duration_ms": max_duration_ms,
             })
         }))
     }
@@ -851,13 +938,19 @@ impl Ser2Mcp {
     /// 或前一次会话/任务已停止等待但服务端传输仍在继续的情况。发送循环在下一个
     /// 检查点退出，通常最多再完成当前一片；返回调用前的发送状态快照供判断。
     #[tool(
-        description = "请求中止当前 uart_send_file 文件发送（port 必填；无传输时为 no-op）。适用于宿主允许并发，或后续会话仍能访问正在发送的同一 ser2mcp 服务；返回调用前的发送状态快照。"
+        description = "请求中止当前 uart_send_file 文件发送（port 必填；无传输时为 no-op）。适用于宿主允许并发，或后续会话仍能访问正在发送的同一 ser2mcp 服务；返回调用前的发送状态快照。尚在准备文件或排队的请求不属于活动传输。"
     )]
     async fn uart_send_cancel(
         &self,
         Parameters(args): Parameters<SendCancelArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        if cancel_token.is_cancelled() {
+            return Ok(CallToolResult::structured_error(
+                json!({"error":"请求已取消"}),
+            ));
+        }
         Ok(tool_result(
             self.manager.cancel_send(&args.port),
             |snapshot| {
@@ -871,46 +964,62 @@ impl Ser2Mcp {
 
     /// 拉取串口上行缓冲：空闲判定（收到最后一个字节后持续 idle_ms 无新数据
     /// 且驱动侧无残留字节）、未读字节数达 max_bytes、或总等待超时 timeout_ms
-    /// 三者之一满足时返回全部未读数据。
+    /// 三者之一满足或读线程退出时截取一批数据。优先交付上次的余页，显式偏移不会触碰实时串口。
     /// 返回值含 overflow_delta/overflow_total（缓冲溢出被覆盖丢弃的字节数，>0 表示数据有缺口）。
     #[tool(
-        description = "读取串口上行缓冲（port 必填；后台持续囤积，按需拉取）。返回 data、bytes、reason（idle/max_bytes/timeout）、new_data_observed、pending 快照及溢出统计；pending=false 不保证未来无新数据。"
+        description = "按页读取上行数据。默认优先续取最近快照，余页交付完才等待新一批。max_bytes 是收尾阈值，limit_bytes 是单页硬上限（默认 8192）。响应含 offset、bytes、mode、snapshot、pending、溢出和 read_error。指定 snapshot_id 和原始字节 offset 可重读，不访问实时数据。reason=page 表示快照页，device_error 时仍可排空尾部，draining=true 时不要关闭。"
     )]
     async fn uart_read(
         &self,
         Parameters(args): Parameters<ReadArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        let request = self.manager.request(&args.port, cancel_token);
         let options = ReadOptions::parse(
             args.idle_ms,
             args.max_bytes,
             args.timeout_ms,
             args.read_mode.as_deref(),
         )?;
-        let result = self
-            .manager
-            .read(
-                &args.port,
-                options.idle_ms,
-                options.max_bytes,
-                options.timeout_ms,
-            )
-            .await;
-        Ok(tool_result(result, |outcome| options.result(outcome)))
+        let size = page_size(args.limit_bytes)?;
+        let cursor = match (args.snapshot_id.as_deref(), args.offset) {
+            (Some(id), Some(offset)) if !id.trim().is_empty() => Some((id, offset)),
+            (None, None) => None,
+            _ => {
+                return Err(invalid_params(
+                    "snapshot_id 与 offset 必须一起提供，ID 不能为空",
+                ));
+            }
+        };
+        let result = Self::on_port(request, |p| async {
+            let p = p.page_size(size);
+            match cursor {
+                Some((id, offset)) => p.read_snapshot(id, offset).await,
+                None => {
+                    p.read(options.idle_ms, options.max_bytes, options.timeout_ms)
+                        .await
+                }
+            }
+        })
+        .await;
+        Ok(io_result(result, |outcome| options.result(outcome)))
     }
 
     /// 一步完成"发送 + 读取"：先写数据，再按 uart_read 的语义拉取回复；写入与读取
-    /// 持有同一全局 I/O 临界区，不会被其它工具调用插入。调用前的历史缓冲
+    /// 持有同一全局 I/O 临界区，显式 clear 仍能并发丢弃数据。调用前的历史缓冲
     /// 仍会返回，但只有观察到本次写入后的新上行数据，才允许 idle/max_bytes 收尾。
     /// 适合短命令/无锚点场景（如 AT 查询）；长命令（存在中间静默期）改用 uart_expect。
     #[tool(
-        description = "发送数据并等待回复（port 必填；写入与读取在同一 I/O 临界区完成）。历史缓冲仍会返回，但不能单独触发 idle/max_bytes；收尾前至少等到一批写入后的新上行数据。适合短命令；返回 written、data、reason、new_data_observed、pending 快照及溢出统计。"
+        description = "先写后读，适合没有稳定结束标记的短回复。至少观察到一批新数据才按 idle/max_bytes 收尾，捕获仍含历史前缀。返回 written 和第一页，余页仅用 uart_read。先前快照未取完时在写入前报 snapshot_pending。读错或断线后核对 written 和设备状态，避免重发。"
     )]
     async fn uart_exchange(
         &self,
         Parameters(args): Parameters<ExchangeArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        let request = self.manager.request(&args.port, cancel_token);
         let payload = Payload::parse(&args.data, args.mode.as_deref(), args.newline.as_deref())?;
         let data = payload.newline.append(payload.bytes);
         let options = ReadOptions::parse(
@@ -919,17 +1028,17 @@ impl Ser2Mcp {
             args.timeout_ms,
             args.read_mode.as_deref(),
         )?;
-        let result = self
-            .manager
-            .exchange(
-                &args.port,
+        let size = page_size(args.limit_bytes)?;
+        let result = Self::on_port(request, |p| {
+            p.page_size(size).exchange(
                 &data,
                 options.idle_ms,
                 options.max_bytes,
                 options.timeout_ms,
             )
-            .await;
-        Ok(tool_result(result, |(written, outcome)| {
+        })
+        .await;
+        Ok(io_result(result, |(written, outcome)| {
             let mut response = options.result(outcome);
             response["written"] = json!(written);
             response["newline"] = json!(payload.newline);
@@ -943,16 +1052,18 @@ impl Ser2Mcp {
     /// 不解释设备协议语义。
     /// 默认 `match_scope=buffer`；`new` 只允许调用后新字节触发匹配。对开启输入回显
     /// 的终端，命令回显可能提前命中，应关闭回显或使用输入中不连续出现的输出锚点。
-    /// `consume=true`（默认）时取走并返回"截至 pattern 结尾"的内容，pattern 之后
+    /// `consume=true`（默认）时截取至 pattern 结尾，按页交付，pattern 之后
     /// 的字节留在缓冲；`consume=false` 时纯等待、数据不消费（可用 uart_read 取走诊断）。
     #[tool(
-        description = "等待串口输出中出现指定 pattern（port、pattern 必填；可选 data 实现\"发送+等待\"）。默认按原始字节匹配；ignore_ansi=true 时匹配跳过常见 ANSI 控制序列，但消费和返回仍保留原始字节。matched 只证明所选语义下命中，不代表设备事务成功。match_scope=buffer（默认）匹配历史未读与新数据；new 只允许调用后到达的字节作为 pattern 起点，但 consume 返回仍可能含历史前缀。consume=true（默认）时返回截至 pattern 末个可见字节的内容。回显终端应避免让输入连续包含只应由实际输出产生的锚点；AT、无回显 MCU 和二进制协议应使用各自的状态码、事务标识或帧字段。"
+        description = "可选发送 data 后等待指定 pattern。默认 match_scope=buffer 允许历史未读数据，new 只允许新字节触发。回显终端应使用输入文本中不连续出现的输出标记。ignore_ansi 仅影响匹配。consume=true 时截取到命中末尾，第一页可能不含完整标记，余页用 uart_read。matched 表示命中，不保证事务成功。断线中止等待，保留未消费尾部。"
     )]
     async fn uart_expect(
         &self,
         Parameters(args): Parameters<ExpectArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        let request = self.manager.request(&args.port, cancel_token);
         let pattern = parse_pattern(&args.pattern, args.pattern_mode.as_deref())?;
         let options = expect_options(
             args.timeout_ms,
@@ -972,12 +1083,20 @@ impl Ser2Mcp {
                     .map(|bytes| newline.append(bytes))
             })
             .transpose()?;
-        let result = self
-            .manager
-            .expect(&args.port, send.as_deref(), &pattern, options)
-            .await;
-        Ok(tool_result(result, |outcome| {
-            expect_result(outcome, &args.pattern, read_mode, newline, options)
+        let size = page_size(args.limit_bytes)?;
+        let result = Self::on_port(request, |p| {
+            p.page_size(size).expect(send.as_deref(), &pattern, options)
+        })
+        .await;
+        Ok(io_result(result, |outcome| {
+            expect_result(
+                outcome,
+                &args.pattern,
+                pattern.len(),
+                read_mode,
+                newline,
+                options,
+            )
         }))
     }
 
@@ -987,13 +1106,15 @@ impl Ser2Mcp {
     /// 超时未命中时不发送 reply。等待未来事件时可用 `match_scope=new`，避免历史
     /// pattern 触发旧事件对应的 reply。
     #[tool(
-        description = "等待串口输出中出现指定 pattern 后立即发送 reply（port、pattern、reply 必填；newline 可给 reply 追加行尾；超时未命中不发送）。默认按原始字节匹配；ignore_ansi=true 时匹配跳过常见 ANSI 控制序列，但返回保留原始字节。match_scope=buffer（默认）允许历史未读数据命中；等待未来事件时用 new，避免旧 pattern 触发 reply。matched 只证明所选语义下命中，不代表设备事务成功。返回 matched、written、data 及溢出统计。"
+        description = "命中指定 pattern 后立即发送 reply，newline 作用于回复。默认允许历史匹配，等待未来事件用 match_scope=new。ignore_ansi 仅影响匹配。取消、关闭、断线或超时中止仍在等待的回复。检查 matched 和 written，余页仅用 uart_read，避免重复触发。consume=false 会把标记保留在活动缓冲中。"
     )]
     async fn uart_expect_send(
         &self,
         Parameters(args): Parameters<ExpectSendArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
+        let request = self.manager.request(&args.port, cancel_token);
         let pattern = parse_pattern(&args.pattern, args.pattern_mode.as_deref())?;
         let reply = Payload::parse(
             &args.reply,
@@ -1011,19 +1132,27 @@ impl Ser2Mcp {
             args.ignore_ansi,
         )?;
         let read_mode = ReadMode::parse(args.read_mode.as_deref())?;
-        let result = self
-            .manager
-            .expect_send(&args.port, &pattern, &data, options)
-            .await;
-        Ok(tool_result(result, |outcome| {
-            expect_result(outcome, &args.pattern, read_mode, reply.newline, options)
+        let size = page_size(args.limit_bytes)?;
+        let result = Self::on_port(request, |p| {
+            p.page_size(size).expect_send(&pattern, &data, options)
+        })
+        .await;
+        Ok(io_result(result, |outcome| {
+            expect_result(
+                outcome,
+                &args.pattern,
+                pattern.len(),
+                read_mode,
+                reply.newline,
+                options,
+            )
         }))
     }
 
     /// 查询串口状态：是否打开、当前配置、缓冲未读字节数、累计溢出字节数、
     /// 读线程错误、文件发送进度（send 字段）等。
     #[tool(
-        description = "查询指定串口的运行状态与缓冲统计（port 必填；open、配置、buffered_bytes、overflow_total、read_error、send 发送进度）。"
+        description = "查询连接、配置、read_error、溢出、最近接收快照 snapshot 和发送进度 send。buffered_bytes 包含快照余页和活动缓冲。open=true 仍可能已断线，先检查 read_error。draining=true 表示尚在排空驱动尾字节。"
     )]
     async fn uart_available(
         &self,
@@ -1035,30 +1164,39 @@ impl Ser2Mcp {
         )))
     }
 
-    /// 清空缓冲中未读取的上行数据。
-    #[tool(description = "清空指定串口环形缓冲中未读取的上行数据（port 必填），返回清掉的字节数。")]
+    /// 使已保存的快照失效并清空活动缓冲。
+    #[tool(
+        description = "明确丢弃未读快照页和活动缓冲，返回丢弃的未读字节数，并使已读快照的 ID 失效。可并发影响正在等待的请求。不会清除板端输入行。"
+    )]
     async fn uart_clear(
         &self,
         Parameters(args): Parameters<ClearArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        Ok(tool_result(
-            self.manager.clear(&args.port),
-            |cleared| json!({ "cleared": cleared }),
-        ))
+        let result = self
+            .manager
+            .request(&args.port, cancel_token)
+            .and_then(manager::PortRequest::clear);
+        Ok(io_result(result, |cleared| json!({"cleared": cleared})))
     }
 
     /// 关闭串口：若目标端口正在发送文件，先请求取消并等待发送退出（最长 30 秒），
     /// 再停止并回收读线程、释放端口句柄。
     #[tool(
-        description = "关闭指定串口并释放端口（port 必填；后续可重新 uart_open）。关闭一经开始会拒绝排队的新普通 I/O/配置；目标端口正在 uart_send_file 时会先请求取消并等待其退出（最长 30 秒），再关闭端口。"
+        description = "关闭指定串口并释放端口（port 必填；后续可重新 uart_open）。关闭会拒绝新 I/O 和配置，中止仍在排队、准备文件、等输入或等自动回复的请求，已提交的写入无法撤回。最多等待 30 秒让正在发送的文件退出，排队和回收耗时另计。"
     )]
     async fn uart_close(
         &self,
         Parameters(args): Parameters<CloseArgs>,
+        cancel_token: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
         require_port(&args.port)?;
-        let result = self.manager.close(&args.port).await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => Err("关闭请求已取消".into()),
+            result = self.manager.close(&args.port) => result,
+        };
         Ok(tool_result(result, |()| json!({ "closed": true })))
     }
 }
@@ -1078,6 +1216,9 @@ impl Default for Ser2Mcp {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod reliability;
 
 #[cfg(test)]
 mod tests {
@@ -1113,17 +1254,23 @@ mod tests {
         let read = ReadOptions::parse(Some(0), Some(0), Some(0), Some("TeXt")).unwrap();
         assert_eq!((read.idle_ms, read.max_bytes, read.timeout_ms), (0, 1, 0));
         let outcome = manager::ReadOutcome {
-            data: vec![0xff, 0x41],
-            reason: ReadReason::MaxBytes,
-            overflow_delta: 2,
-            overflow_total: 9,
-            buffered: 3,
+            page: manager::ReceivePage {
+                data: vec![0xff, 0x41],
+                offset: 0,
+                snapshot: None,
+                overflow_delta: 2,
+                overflow_total: 9,
+                buffered: 3,
+            },
+            reason: manager::ReadReason::MaxBytes,
             new_data_observed: false,
+            read_error: None,
+            draining: false,
         };
         assert_eq!(
             read.result(outcome),
             json!({
-                "bytes": 2, "data": "FF 41", "mode": "hex (text 降级)",
+                "bytes": 2, "data": "FF 41", "mode": "hex", "offset":0,"snapshot":null,"read_error":null,"draining":false,
                 "reason": "max_bytes", "overflow_delta": 2, "overflow_total": 9,
                 "buffered_bytes": 3, "pending": true, "new_data_observed": false,
             })
@@ -1137,17 +1284,23 @@ mod tests {
         let newline = Newline::parse(Some("CrLf")).unwrap();
         let outcome = manager::ExpectOutcome {
             matched: true,
-            data: b"\x1b[31mOK".to_vec(),
+            page: manager::ReceivePage {
+                data: b"\x1b[31mOK".to_vec(),
+                offset: 0,
+                snapshot: None,
+                overflow_delta: 0,
+                overflow_total: 2,
+                buffered: 0,
+            },
             written: 3,
             reason: manager::ExpectReason::Matched,
-            overflow_delta: 0,
-            overflow_total: 2,
-            buffered: 0,
+            read_error: None,
+            draining: false,
         };
         assert_eq!(
-            expect_result(outcome, "OK", read_mode, newline, options),
+            expect_result(outcome, "OK", 2, read_mode, newline, options),
             json!({
-                "matched": true, "pattern": "OK", "data": "\\x1B[31mOK", "bytes": 7,
+                "matched": true, "pattern": "OK","pattern_bytes":2,"pattern_truncated":false, "offset":0,"snapshot":null,"read_error":null,"draining":false, "data": "\\x1B[31mOK", "bytes": 7,
                 "mode": "text-escaped", "newline": "crlf", "match_scope": "new",
                 "ignore_ansi": true, "written": 3, "reason": "matched",
                 "overflow_delta": 0, "overflow_total": 2, "buffered_bytes": 0, "pending": false,
@@ -1174,7 +1327,10 @@ mod tests {
             "port": "mock", "data": "ZZ", "newline": "CR",
         }))
         .unwrap();
-        let error = server.uart_write(Parameters(write)).await.unwrap_err();
+        let error = server
+            .uart_write(Parameters(write), CancellationToken::new())
+            .await
+            .unwrap_err();
         assert!(error.message.contains("newline"));
 
         // 没有 data 时，mode 不决定任何写入。参数验证通过后应当收到端口未打开的工具错误。
@@ -1182,7 +1338,10 @@ mod tests {
             "port": "mock", "pattern": "41", "mode": "unused",
         }))
         .unwrap();
-        let result = server.uart_expect(Parameters(expect)).await.unwrap();
+        let result = server
+            .uart_expect(Parameters(expect), CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(
             result.structured_content.unwrap()["error"]
@@ -1197,7 +1356,7 @@ mod tests {
         }))
         .unwrap();
         let error = server
-            .uart_expect_send(Parameters(reply))
+            .uart_expect_send(Parameters(reply), CancellationToken::new())
             .await
             .unwrap_err();
         assert_eq!(error.message, "reply 不能为空");

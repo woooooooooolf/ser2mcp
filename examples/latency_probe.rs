@@ -133,6 +133,7 @@ async fn exchange_once(
             "mode": "text",
             "idle_ms": idle_ms,
             "timeout_ms": timeout_ms,
+            "limit_bytes": ser2mcp::manager::DEFAULT_BUFFER_SIZE,
             "read_mode": "text-escaped",
         }),
     )
@@ -168,6 +169,15 @@ enum Sample {
 }
 
 fn classify_sample(response: &Value, command: &str, marker: &str) -> Sample {
+    if response["reason"] == "device_error"
+        || !response["read_error"].is_null()
+        || response["snapshot"]["remaining_bytes"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0
+    {
+        return Sample::MissingResponse;
+    }
     if response["reason"] == "timeout" {
         return Sample::Timeout;
     }
@@ -534,6 +544,18 @@ mod tests {
             Sample::Overflow
         );
         response["overflow_delta"] = json!(0);
+        response["reason"] = json!("device_error");
+        assert_eq!(
+            classify_sample(&response, &command, &marker),
+            Sample::MissingResponse
+        );
+        response["reason"] = json!("idle");
+        response["snapshot"] = json!({"remaining_bytes":1});
+        assert_eq!(
+            classify_sample(&response, &command, &marker),
+            Sample::MissingResponse
+        );
+        response["snapshot"] = Value::Null;
         response["new_data_observed"] = json!(false);
         assert_eq!(
             classify_sample(&response, &command, &marker),

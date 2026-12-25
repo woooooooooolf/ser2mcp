@@ -1,6 +1,6 @@
 //! 文件发送的共享状态、取消检查点及写入进度。
 use super::*;
-use tokio_util::sync::CancellationToken;
+use crate::sendfile::ChunkIter;
 
 /// 发送会话的共享状态：进度快照 + 取消标志 + 完成通知（供 `uart_close` 中断）。
 /// 每个活动端口一个；随端口生命周期存在，`uart_open` 时新建。
@@ -128,16 +128,33 @@ impl Transfer {
         }
     }
 
-    fn fail(&mut self, error: impl std::fmt::Display) -> String {
+    fn fail(&mut self, stage: &'static str, error: impl std::fmt::Display) -> IoError {
         self.reason = EndReason::Error;
-        format!(
-            "{error}（累计驱动已接受 {} 字节，完成 {} 片）",
-            self.accepted_bytes, self.completed_chunks
-        )
+        IoError {
+            error: format!(
+                "{error}（累计驱动已接受 {} 字节，完成 {} 片）",
+                self.accepted_bytes, self.completed_chunks
+            ),
+            stage,
+            written: self.accepted_bytes,
+            consumed_bytes: 0,
+            chunks: Some(self.completed_chunks),
+            snapshot: None,
+        }
     }
 
-    fn cancelled(&self, token: Option<&CancellationToken>) -> bool {
-        self.state.is_cancelled() || token.is_some_and(CancellationToken::is_cancelled)
+    fn cancelled(&self, request: &PortRequest<'_>) -> bool {
+        self.state.is_cancelled() || request.stopped()
+    }
+
+    fn stop_reason(&self, request: &PortRequest<'_>) -> Option<EndReason> {
+        if request.status.is_failed() {
+            Some(EndReason::DeviceError)
+        } else if self.cancelled(request) {
+            Some(EndReason::Cancelled)
+        } else {
+            None
+        }
     }
 
     async fn wait_gap(
@@ -145,7 +162,7 @@ impl Transfer {
         gap: Duration,
         started: Instant,
         limit: Option<Duration>,
-        token: Option<&CancellationToken>,
+        request: &PortRequest<'_>,
     ) -> Option<EndReason> {
         if gap.is_zero() {
             // 同步读文件和驱动写入之间提供调度点，单工作线程也能处理查询和取消。
@@ -154,7 +171,7 @@ impl Transfer {
         }
         let gap_start = Instant::now();
         loop {
-            if self.cancelled(token) {
+            if self.cancelled(request) {
                 return Some(EndReason::Cancelled);
             }
             let budget = limit
@@ -170,46 +187,41 @@ impl Transfer {
             if wait.is_zero() {
                 return None;
             }
-            if let Some(token) = token {
-                tokio::select! {
-                    _ = token.cancelled() => return Some(EndReason::Cancelled),
-                    _ = tokio::time::sleep(wait) => {}
-                }
-            } else {
-                tokio::time::sleep(wait).await;
+            if request.wait(tokio::time::sleep(wait)).await.is_err() {
+                return Some(EndReason::Cancelled);
             }
         }
     }
 }
 
-impl SerialManager {
-    /// 流式发送文件内容（分片 + 可选片间间隔），全程持有 `io_lock`，期间其它
-    /// 普通 I/O/配置/期待工具调用排队；`uart_available` / `uart_clear` 不受影响，
-    /// `uart_send_cancel` 与目标端口的 `uart_close` 可请求取消。
-    ///
-    /// `chunks` 为已编码（base64 含换行）的待发送分片迭代器；`total_bytes` 为
-    /// 原始文件字节数。每个检查点（每片写入前）检测取消标志（`uart_send_cancel`
-    /// / `uart_close` / 客户端取消令牌 `cancel_token`）与读线程错误：
-    /// 被中止时返回 `reason="cancelled"`（非错误）；显式时限到达时返回
-    /// `reason="duration_limit"`。调用方可用 `sent_bytes` 与对端对账后决定是否
-    /// 重发。分片读取失败（`Err`）时终止并返回错误，错误信息含已发送进度。
+impl PortRequest<'_> {
+    /// 按打开时的原始长度发送文件。发送开始后，取消和时限在分片或间隔检查点生效。
+    /// 读取或写入失败保留驱动已接受量与已成功刷新的片数。
     pub async fn send_file(
-        &self,
-        port_name: &str,
-        chunks: impl Iterator<Item = Result<Vec<u8>, String>>,
+        self,
+        chunks: ChunkIter,
+        gap_ms: u64,
+        max_duration_ms: Option<u64>,
+    ) -> Result<SendFileOutcome, IoError> {
+        let total = chunks.raw_bytes();
+        self.send_chunks(chunks, total, gap_ms, max_duration_ms)
+            .await
+    }
+
+    pub(super) async fn send_chunks(
+        self,
+        mut chunks: impl Iterator<Item = Result<Vec<u8>, String>>,
         total_bytes: u64,
         gap_ms: u64,
         max_duration_ms: Option<u64>,
-        cancel_token: Option<&CancellationToken>,
-    ) -> Result<SendFileOutcome, String> {
+    ) -> Result<SendFileOutcome, IoError> {
         // 与关闭状态检查在同一个端口表临界区内发布 active。io_lock 保证下列
         // 句柄在发送期间属于本次打开，关闭会先请求取消、等待退出再移除端口。
-        let (_guard, (port, buffer, read_error, mut transfer)) = self
-            .acquire_io(port_name, |active| {
+        let (_guard, (port, buffer, mut transfer)) = self
+            .acquire(|active| {
                 (
                     active.port.clone(),
                     active.buffer.clone(),
-                    active.read_error.clone(),
                     Transfer::start(&active.send, total_bytes),
                 )
             })
@@ -218,24 +230,23 @@ impl SerialManager {
         let started = Instant::now();
         let limit = max_duration_ms.map(Duration::from_millis);
         let gap = Duration::from_millis(gap_ms);
-        let mut device_error = None;
-        let mut chunks = chunks;
         transfer.reason = loop {
-            let Some(chunk) = chunks.next() else {
+            if let Some(reason) = transfer.stop_reason(&self) {
+                break reason;
+            }
+            let chunk = chunks.next();
+            // 读取慢文件或检查 EOF 期间也可能断开，不能发送这一片或误报完成。
+            if let Some(reason) = transfer.stop_reason(&self) {
+                break reason;
+            }
+            let Some(chunk) = chunk else {
                 break EndReason::Completed;
             };
-            let chunk = chunk.map_err(|error| transfer.fail(error))?;
-            if transfer.cancelled(cancel_token) {
-                break EndReason::Cancelled;
-            }
-            if let Some(error) = read_error.lock().unwrap().clone() {
-                device_error = Some(error);
-                break EndReason::DeviceError;
-            }
+            let chunk = chunk.map_err(|error| transfer.fail("file_read", error))?;
             if limit.is_some_and(|t| started.elapsed() >= t) {
                 break EndReason::DurationLimit;
             }
-            match write_locked(&port, &chunk) {
+            match write_locked(&port, &chunk, || transfer.stop_reason(&self).is_some()) {
                 Ok(n) => {
                     transfer.accepted_bytes += n as u64;
                     transfer.completed_chunks += 1;
@@ -243,13 +254,23 @@ impl SerialManager {
                         .state
                         .update(transfer.accepted_bytes, transfer.completed_chunks);
                 }
+                Err(WriteFailure::Cancelled { accepted }) => {
+                    transfer.accepted_bytes += accepted as u64;
+                    break transfer.stop_reason(&self).unwrap_or(EndReason::Cancelled);
+                }
                 Err(e) => {
                     transfer.accepted_bytes += e.accepted() as u64;
-                    return Err(transfer.fail(e));
+                    return Err(transfer.fail(e.stage(), e));
                 }
             }
-            if let Some(reason) = transfer.wait_gap(gap, started, limit, cancel_token).await {
-                break reason;
+            tokio::select! {
+                biased;
+                _ = self.status.failed() => break EndReason::DeviceError,
+                reason = transfer.wait_gap(gap, started, limit, &self) => {
+                    if let Some(reason) = reason {
+                        break reason;
+                    }
+                }
             }
         };
         let overflow_total = buffer.stats().1;
@@ -261,10 +282,16 @@ impl SerialManager {
             elapsed_ms: started.elapsed().as_millis() as u64,
             overflow_delta: overflow_total.saturating_sub(overflow_before),
             overflow_total,
-            device_error,
+            device_error: if matches!(transfer.reason, EndReason::DeviceError) {
+                self.status.error()
+            } else {
+                None
+            },
         })
     }
+}
 
+impl SerialManager {
     /// 请求中止当前 `uart_send_file` 传输（无传输时为 no-op）。
     /// 返回调用前的进度快照，供调用方判断是否真的中止了传输。
     pub fn cancel_send(&self, port_name: &str) -> Result<SendProgress, String> {
@@ -277,5 +304,90 @@ impl SerialManager {
             active.send.cancel();
         }
         Ok(snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manager::mock::{Behavior, attach, disconnect};
+
+    #[tokio::test]
+    async fn disconnect_stops_before_next_file_read_and_does_not_follow_reopen() {
+        for gap in [0, MAX_SEND_GAP_MS] {
+            let m = SerialManager::new();
+            let (sent, _) = attach(&m, Behavior::Normal);
+            let chunks = std::iter::once(Ok(b"ONE".to_vec()))
+                .chain(std::iter::from_fn(|| panic!("断开后仍在读取下一片")));
+            let request = m.request("mock", CancellationToken::new()).unwrap();
+            let mut tx = Box::pin(request.send_chunks(chunks, 6, gap, None));
+            tokio::select! {
+                biased;
+                _ = &mut tx => panic!("应停在首片后的等待点"),
+                _ = std::future::ready(()) => {}
+            }
+            disconnect(&m, "mock");
+            let outcome = tokio::time::timeout(Duration::from_secs(1), tx)
+                .await
+                .unwrap()
+                .unwrap();
+            let info = m.available("mock");
+            assert_eq!(outcome.reason, "device_error");
+            assert_eq!(outcome.device_error.as_deref(), Some("mock disconnected"));
+            assert_eq!(info.read_error, outcome.device_error);
+            assert_eq!((outcome.sent_bytes, outcome.chunks), (3, 1));
+            assert_eq!((info.send.sent_bytes, info.send.chunks), (3, 1));
+            assert_eq!(info.send.last_reason.as_deref(), Some("device_error"));
+            assert!(!info.send.active);
+            assert_eq!(*sent.lock().unwrap(), b"ONE");
+            m.close("mock").await.unwrap();
+            attach(&m, Behavior::Normal);
+            assert!(m.available("mock").read_error.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn file_stops_on_failure_before_first_write_or_after_short_write() {
+        for (behavior, expected) in [
+            (Behavior::Normal, &b""[..]),
+            (Behavior::ShortThenDisconnect, &b"AB"[..]),
+        ] {
+            let m = SerialManager::new();
+            let (sent, _) = attach(&m, behavior);
+            let request = m.request("mock", CancellationToken::new()).unwrap();
+            if behavior == Behavior::Normal {
+                disconnect(&m, "mock");
+            }
+            let chunks = std::iter::once(Ok(b"ABCD".to_vec()));
+            let out = request.send_chunks(chunks, 4, 0, None).await.unwrap();
+            assert_eq!(out.reason, "device_error");
+            assert_eq!(out.device_error.as_deref(), Some("mock disconnected"));
+            assert_eq!((out.sent_bytes, out.chunks), (expected.len() as u64, 0));
+            assert_eq!(*sent.lock().unwrap(), expected);
+            let progress = m.available("mock").send;
+            assert_eq!(progress.last_reason.as_deref(), Some("device_error"));
+            assert_eq!((progress.sent_bytes, progress.chunks), (out.sent_bytes, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_while_reading_a_chunk_prevents_submission_or_false_completion() {
+        for chunk in [None, Some(Ok(vec![1]))] {
+            let m = SerialManager::new();
+            let (sent, _) = attach(&m, Behavior::Normal);
+            let chunks = std::iter::from_fn(|| {
+                disconnect(&m, "mock");
+                chunk.clone()
+            });
+            let out = m
+                .request("mock", CancellationToken::new())
+                .unwrap()
+                .send_chunks(chunks, 1, 0, None)
+                .await
+                .unwrap();
+            assert_eq!(out.reason, "device_error");
+            assert_eq!((out.sent_bytes, out.chunks), (0, 0));
+            assert!(sent.lock().unwrap().is_empty());
+        }
     }
 }

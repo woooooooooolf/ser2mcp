@@ -7,10 +7,11 @@
 //! 上行：串口 ──► 事件驱动读线程(生产者) ──► RingBuf(有界环形缓冲) ──► uart_read/uart_exchange/uart_expect(消费者)
 //! 下行：uart_write / uart_send_file ──► 写句柄（io_lock 临界区内循环写 + flush）──► 串口
 //! ```
-//! - 读线程只做"读串口 → 写缓冲"，永不阻塞在向 host 发送上；
+//! - 读线程只做“读串口 → 写缓冲”，退出时发布读错，唤醒等待者。
+//! - 普通读取和匹配共享一个可重读快照，后续数据仍进入活动环形缓冲。
 //! - 缓冲写满后覆盖最旧数据并累计溢出计数，数据缺口可被上层检测；
 //! - 写/读/交换/配置/期待/文件发送/关闭经 `io_lock` 串行化；关闭一经开始，后续
-//!   排队的普通 I/O/配置会拒绝执行，避免在释放端口前产生新的外部副作用；
+//!   排队的普通 I/O/配置及仍在等输入的请求会中止，已提交的驱动写入不能撤回；
 //! - available/clear/cancel 不持有该锁，可在文件发送期间查询、清缓冲或请求取消；
 //! - 文件发送每片检查点检测：可选时限、取消标志（uart_send_cancel / uart_close）、
 //!   客户端取消令牌、端口是否仍打开、读线程致命错误（设备物理断开等）。
@@ -24,13 +25,21 @@ use crate::ring::RingBuf;
 pub use crate::ring::{MAX_BUFFER_SIZE, MAX_PATTERN_SIZE};
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
+mod delivery;
+#[cfg(test)]
+pub(crate) mod mock;
+use delivery::Delivery;
+pub use delivery::{DEFAULT_PAGE_BYTES, MAX_PAGE_BYTES, PageSize, ReceivePage, SnapshotInfo};
 mod receive;
+mod request;
+pub use request::{IoError, PortRequest};
+use tokio_util::sync::CancellationToken;
 mod session;
 #[cfg(test)]
 mod tests;
 mod transfer;
 
-use crate::reader::ReaderThread;
+use crate::reader::{ReaderStatus, ReaderThread};
 pub(crate) use session::PortConfigPatch;
 use transfer::SendState;
 
@@ -161,16 +170,14 @@ pub struct PortInfo {
 /// 读取结果（`uart_read` / `uart_exchange` 返回值）。
 #[derive(Debug)]
 pub struct ReadOutcome {
-    /// 本次取走的全部未读字节。
-    pub data: Vec<u8>,
-    /// 返回原因（idle / max_bytes / timeout）。
+    /// 本次返回的一页数据与快照位置。
+    pub page: ReceivePage,
+    /// 返回原因（idle / max_bytes / timeout / page / device_error）。
     pub reason: ReadReason,
-    /// 自上次读取以来因缓冲溢出被覆盖丢弃的字节数（>0 表示数据有缺口）。
-    pub overflow_delta: u64,
-    /// 自打开以来累计的溢出字节数。
-    pub overflow_total: u64,
-    /// 取走后缓冲中剩余的未读字节数。
-    pub buffered: usize,
+    /// 读线程致命错误。即使断开，仍可取回快照及活动缓冲中的尾数据。
+    pub read_error: Option<String>,
+    /// 已观察到挂断，读线程仍在排空驱动尾字节。此时空缓冲并非最终状态。
+    pub draining: bool,
     /// 本次调用开始（`uart_exchange` 为写入开始）后，是否观察到新的上行数据。
     ///
     /// 返回数据仍可能包含调用前的历史缓冲；本字段只描述是否出现过新的读线程写入。
@@ -178,8 +185,13 @@ pub struct ReadOutcome {
 }
 
 /// 读取返回原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ReadReason {
+    /// 续取或复读历史快照，没有等待设备。
+    Page,
+    /// 读线程异常退出，已停止等待。
+    DeviceError,
     /// 空闲判定：有未读数据且持续 idle_ms 无新字节。
     Idle,
     /// 未读字节数达到 max_bytes 上限（防缓冲堆积）。
@@ -201,22 +213,19 @@ struct ReadLimits {
 /// 期待匹配结果（`uart_expect` / `uart_expect_send` 返回值）。
 #[derive(Debug)]
 pub struct ExpectOutcome {
-    /// 是否在超时前匹配到 pattern。
+    /// 是否在截止时间前匹配到完整 pattern，第一页不一定包含标记。
     pub matched: bool,
-    /// `consume=true` 且命中时取走的"截至 pattern 结尾"的内容；否则为空。
-    pub data: Vec<u8>,
+    /// 截获的前缀按页交付。未命中或不消费时本页为空。
+    pub page: ReceivePage,
+    /// 读线程致命错误。断开会中止仍在等待的自动回复。
+    pub read_error: Option<String>,
+    /// 已观察到挂断，读线程仍在排空驱动尾字节。此时空缓冲并非最终状态。
+    pub draining: bool,
     /// 本次调用实际写入的字节数（`uart_expect` 传 `data` 时 / `uart_expect_send` 的
     /// `reply`；超时未命中时不发送 reply，该字段为发送侧的字节数）。
     pub written: usize,
-    /// 返回原因（matched / timeout）。
+    /// 返回原因（matched / timeout / device_error）。
     pub reason: ExpectReason,
-    /// 自上次消费以来因缓冲溢出被覆盖丢弃的字节数。`consume=false` 时不消费数据，
-    /// 命中时返回 0，超时仍报告增量，两者均不更新消费基线。
-    pub overflow_delta: u64,
-    /// 自打开以来累计的溢出字节数。
-    pub overflow_total: u64,
-    /// 调用结束后缓冲中剩余的未读字节数。
-    pub buffered: usize,
 }
 
 /// `uart_expect` 系列允许参与匹配的缓冲范围。
@@ -233,7 +242,7 @@ pub enum MatchScope {
 pub struct ExpectOptions {
     /// 总等待超时（毫秒）。
     pub timeout_ms: u64,
-    /// 命中后是否消费至 pattern 末尾。
+    /// 命中后是否截取至 pattern 末尾并按页交付。
     pub consume: bool,
     /// 允许参与匹配的缓冲范围。
     pub match_scope: MatchScope,
@@ -242,8 +251,11 @@ pub struct ExpectOptions {
 }
 
 /// 期待匹配返回原因。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExpectReason {
+    /// 读线程异常退出，保留尚未消费的尾部。
+    DeviceError,
     /// 在超时前匹配到 pattern。
     Matched,
     /// 达到 timeout_ms 总超时仍未匹配（数据不消费，留在缓冲供诊断）。
@@ -271,7 +283,9 @@ pub struct AvailableInfo {
     pub read_timeout_ms: Option<u64>,
     /// 环形缓冲容量（字节）。
     pub buffer_size: Option<usize>,
-    /// 缓冲中未读字节数。
+    /// 最近一次非空接收快照，已读完仍可按 ID 和偏移重读。
+    pub snapshot: Option<SnapshotInfo>,
+    /// 快照未交付字节数与活动缓冲未读字节数之和。
     pub buffered_bytes: usize,
     /// 当前是否存在未读缓冲数据（`buffered_bytes > 0` 的便捷快照）。
     pub pending: bool,
@@ -279,6 +293,8 @@ pub struct AvailableInfo {
     pub overflow_total: u64,
     /// 读线程的致命错误（端口被拔等），正常时为 `None`。
     pub read_error: Option<String>,
+    /// 已观察到挂断，读线程仍在排空驱动尾字节。此时空缓冲并非最终状态。
+    pub draining: bool,
     /// 文件发送状态（`uart_send_file` 进行中/最近一次结果）。
     pub send: SendProgress,
 }
@@ -330,10 +346,12 @@ struct ActivePort {
     config: PortConfig,
     port_name: String,
     buffer: Arc<RingBuf>,
-    read_error: Arc<Mutex<Option<String>>>,
-    last_overflow: Arc<Mutex<u64>>,
+    read_error: ReaderStatus,
+    delivery: Arc<Mutex<Delivery>>,
     send: Arc<SendState>,
     closing: Arc<AtomicUsize>,
+    // 同一次关闭唤醒所有已绑定的普通请求。撤销关闭后，新请求使用新的令牌。
+    interrupt: CancellationToken,
 }
 impl ActivePort {
     /// 关闭开始后，不允许排队的普通 I/O/配置在最终释放句柄前继续执行。
@@ -390,37 +408,6 @@ impl SerialManager {
             .collect())
     }
 
-    /// 排队时只记录连接身份，避免延长驱动句柄寿命。拿锁后必须确认仍是同一次打开。
-    /// select 在端口表锁内执行，限于克隆句柄和发布状态，不访问驱动。
-    async fn acquire_io<'a, T>(
-        &'a self,
-        name: &str,
-        select: impl FnOnce(&ActivePort) -> T,
-    ) -> Result<(tokio::sync::MutexGuard<'a, ()>, T), String> {
-        let identity = {
-            let ports = self.ports.lock().unwrap();
-            let active = ports.get(name).ok_or_else(|| not_open(name))?;
-            active.ensure_io_allowed()?;
-            active.closing.clone()
-        };
-        let guard = self.io_lock.lock().await;
-        let ports = self.ports.lock().unwrap();
-        let active = ports.get(name).ok_or_else(|| not_open(name))?;
-        if !Arc::ptr_eq(&identity, &active.closing) {
-            return Err(session_changed(name));
-        }
-        active.ensure_io_allowed()?;
-        Ok((guard, select(active)))
-    }
-
-    /// 只写不等回复。驱动部分接受后失败时，错误中保留进度。
-    pub async fn write(&self, port_name: &str, data: &[u8]) -> Result<usize, String> {
-        let (_guard, port) = self
-            .acquire_io(port_name, |active| active.port.clone())
-            .await?;
-        write_locked(&port, data).map_err(|e| e.to_string())
-    }
-
     /// 运行状态快照。
     pub fn available(&self, port_name: &str) -> AvailableInfo {
         let ports = self.ports.lock().unwrap();
@@ -435,14 +422,19 @@ impl SerialManager {
                 flow_control: None,
                 read_timeout_ms: None,
                 buffer_size: None,
+                snapshot: None,
                 buffered_bytes: 0,
                 pending: false,
                 overflow_total: 0,
                 read_error: None,
+                draining: false,
                 send: SendProgress::default(),
             },
             Some(active) => {
-                let (buffered, overflow_total) = active.buffer.stats();
+                let delivery = active.delivery.lock().unwrap();
+                let (read_error, draining) = active.read_error.snapshot();
+                let (live, overflow_total) = active.buffer.stats();
+                let buffered = live + delivery.remaining();
                 let cfg = &active.config;
                 AvailableInfo {
                     open: true,
@@ -468,21 +460,16 @@ impl SerialManager {
                     ),
                     read_timeout_ms: Some(cfg.read_timeout_ms),
                     buffer_size: Some(cfg.buffer_size),
+                    snapshot: delivery.info(),
                     buffered_bytes: buffered,
                     pending: buffered > 0,
                     overflow_total,
-                    read_error: active.read_error.lock().unwrap().clone(),
+                    read_error,
+                    draining,
                     send: active.send.snapshot(),
                 }
             }
         }
-    }
-
-    /// 清空缓冲中的未读数据，返回清掉的字节数。
-    pub fn clear(&self, port_name: &str) -> Result<usize, String> {
-        let ports = self.ports.lock().unwrap();
-        let active = ports.get(port_name).ok_or_else(|| not_open(port_name))?;
-        Ok(active.buffer.clear_counted())
     }
 }
 
@@ -512,6 +499,9 @@ fn stop_bits_to_u8(v: StopBits) -> u8 {
 
 #[derive(Debug)]
 enum WriteFailure {
+    Cancelled {
+        accepted: usize,
+    },
     Write {
         accepted: usize,
         error: std::io::Error,
@@ -523,9 +513,18 @@ enum WriteFailure {
 }
 
 impl WriteFailure {
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::Write { .. } | Self::Cancelled { .. } => "write",
+            Self::Flush { .. } => "flush",
+        }
+    }
+
     fn accepted(&self) -> usize {
         match self {
-            Self::Write { accepted, .. } | Self::Flush { accepted, .. } => *accepted,
+            Self::Write { accepted, .. }
+            | Self::Flush { accepted, .. }
+            | Self::Cancelled { accepted } => *accepted,
         }
     }
 }
@@ -533,6 +532,12 @@ impl WriteFailure {
 impl std::fmt::Display for WriteFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (stage, error) = match self {
+            Self::Cancelled { accepted } => {
+                return write!(
+                    f,
+                    "写入已中止（驱动已接受 {accepted} 字节，对端接收状态未知）"
+                );
+            }
             Self::Write { error, .. } => ("写入", error),
             Self::Flush { error, .. } => ("flush", error),
         };
@@ -545,10 +550,18 @@ impl std::fmt::Display for WriteFailure {
 }
 
 /// 调用方持有全局 I/O 锁。只统计 write 明确返回的字节数，保留 flush 失败阶段。
-fn write_locked(port: &PortHandle, data: &[u8]) -> Result<usize, WriteFailure> {
+fn write_locked(
+    port: &PortHandle,
+    data: &[u8],
+    stopped: impl Fn() -> bool,
+) -> Result<usize, WriteFailure> {
     let mut port = port.lock().unwrap();
     let mut accepted = 0;
     while accepted < data.len() {
+        // 短写之后，剩余字节仍未提交。若当前系统调用已接受全部数据，则完成 flush。
+        if stopped() {
+            return Err(WriteFailure::Cancelled { accepted });
+        }
         let n = port
             .write(&data[accepted..])
             .map_err(|error| WriteFailure::Write { accepted, error })?;

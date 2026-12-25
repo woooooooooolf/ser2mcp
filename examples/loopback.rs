@@ -83,31 +83,35 @@ fn loopback(port: &str, baudrate: u32) {
 
     let rt = tokio::runtime::Runtime::new().expect("创建运行时失败");
     let outcome = rt.block_on(async {
-        let _ = mgr.write(port, &payload).await?;
-        mgr.read(port, 500, 64 * 1024, 3000).await
+        mgr.request(port, Default::default())?
+            .write(&payload)
+            .await?;
+        mgr.request(port, Default::default())?
+            .read(500, 64 * 1024, 3000)
+            .await
     });
 
     match outcome {
         Ok(o) => {
             println!(
                 "收到 {} 字节, reason={:?}, overflow_delta={}",
-                o.data.len(),
+                o.page.data.len(),
                 o.reason,
-                o.overflow_delta
+                o.page.overflow_delta
             );
-            if o.data.is_empty() {
+            if o.page.data.is_empty() {
                 eprintln!("FAIL: 3 秒内未收到任何数据（检查 TX-RX 是否短接/波特率是否匹配）");
                 std::process::exit(1);
             }
             // 校验：返回数据应包含发送内容（回环可能把发送内容原样回显，含开头）
             let sent_hex = &hex_payload;
-            let recv_hex = hex::encode(&o.data);
+            let recv_hex = hex::encode(&o.page.data);
             let matched =
                 recv_hex.len() >= sent_hex.len() && recv_hex[..sent_hex.len()] == *sent_hex;
             if matched {
                 println!("PASS: 回环数据与发送一致（前 {} 字节）", payload.len());
                 println!("发送: {sent_hex}");
-                if o.data.len() > payload.len() {
+                if o.page.data.len() > payload.len() {
                     println!("额外回显: {}", &recv_hex[sent_hex.len()..]);
                 }
             } else {

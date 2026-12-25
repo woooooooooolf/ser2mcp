@@ -1,193 +1,10 @@
+use super::mock::{Behavior, attach};
 use super::*;
-use std::io;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Behavior {
-    Normal,
-    Error,
-    ShortThenError,
-    WriteZero,
-    FlushError,
-    Append,
-    ClearThenAppend,
-}
+mod reception;
 
-struct FakePort {
-    trigger: AtomicBool,
-    sent: Arc<Mutex<Vec<u8>>>,
-    behavior: Behavior,
-    buf: Arc<RingBuf>,
-}
-
-impl io::Read for FakePort {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        unreachable!()
-    }
-}
-
-impl io::Write for FakePort {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let mut sent = self.sent.lock().unwrap();
-        let n = match self.behavior {
-            Behavior::ShortThenError if !sent.is_empty() => {
-                return Err(io::Error::other("simulated timeout"));
-            }
-            Behavior::ShortThenError => 2.min(data.len()),
-            Behavior::Error => return Err(io::Error::other("simulated write failure")),
-            Behavior::WriteZero => 0,
-            _ => data.len(),
-        };
-        sent.extend_from_slice(&data[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.behavior == Behavior::FlushError {
-            Err(io::Error::other("simulated flush failure"))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-impl SerialPort for FakePort {
-    fn name(&self) -> Option<String> {
-        Some("mock".to_string())
-    }
-
-    fn bytes_to_read(&self) -> serialport::Result<u32> {
-        if self.trigger.swap(false, Ordering::SeqCst) {
-            if self.behavior == Behavior::ClearThenAppend {
-                self.buf.clear();
-            }
-            self.buf.push(b"NEW");
-        }
-        Ok(0)
-    }
-
-    fn baud_rate(&self) -> serialport::Result<u32> {
-        unreachable!()
-    }
-
-    fn data_bits(&self) -> serialport::Result<DataBits> {
-        unreachable!()
-    }
-
-    fn flow_control(&self) -> serialport::Result<FlowControl> {
-        unreachable!()
-    }
-
-    fn parity(&self) -> serialport::Result<Parity> {
-        unreachable!()
-    }
-
-    fn stop_bits(&self) -> serialport::Result<StopBits> {
-        unreachable!()
-    }
-
-    fn timeout(&self) -> Duration {
-        unreachable!()
-    }
-
-    fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
-        Ok(())
-    }
-
-    fn set_data_bits(&mut self, _: DataBits) -> serialport::Result<()> {
-        Err(serialport::Error::new(
-            serialport::ErrorKind::InvalidInput,
-            "mock rejected data_bits",
-        ))
-    }
-
-    fn set_flow_control(&mut self, _: FlowControl) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn set_parity(&mut self, _: Parity) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn set_stop_bits(&mut self, _: StopBits) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn set_timeout(&mut self, _: Duration) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
-        unreachable!()
-    }
-
-    fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
-        unreachable!()
-    }
-
-    fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
-        unreachable!()
-    }
-
-    fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
-        unreachable!()
-    }
-
-    fn bytes_to_write(&self) -> serialport::Result<u32> {
-        unreachable!()
-    }
-
-    fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn try_clone(&self) -> serialport::Result<Box<dyn SerialPort>> {
-        unreachable!()
-    }
-
-    fn set_break(&self) -> serialport::Result<()> {
-        unreachable!()
-    }
-
-    fn clear_break(&self) -> serialport::Result<()> {
-        unreachable!()
-    }
-}
-
-fn attach(m: &SerialManager, behavior: Behavior) -> (Arc<Mutex<Vec<u8>>>, Arc<RingBuf>) {
-    let buf = RingBuf::new(128);
-    let sent = Arc::new(Mutex::new(vec![]));
-    let fp = FakePort {
-        trigger: AtomicBool::new(matches!(
-            behavior,
-            Behavior::Append | Behavior::ClearThenAppend
-        )),
-        behavior,
-        buf: buf.clone(),
-        sent: sent.clone(),
-    };
-    m.ports.lock().unwrap().insert(
-        "mock".into(),
-        ActivePort {
-            port: Arc::new(Mutex::new(Box::new(fp))),
-            config: PortConfig::default(),
-            port_name: "mock".into(),
-            buffer: buf.clone(),
-            _reader: None,
-            read_error: Arc::new(Mutex::new(None)),
-            last_overflow: Arc::new(Mutex::new(0)),
-            send: Arc::new(SendState::new()),
-            closing: Arc::new(AtomicUsize::new(0)),
-        },
-    );
-    (sent, buf)
+fn request(m: &SerialManager) -> PortRequest<'_> {
+    m.request("mock", CancellationToken::new()).unwrap()
 }
 
 fn expect_options(timeout_ms: u64) -> ExpectOptions {
@@ -213,12 +30,12 @@ async fn queued_io_never_moves_to_a_reopened_port() {
     let m = SerialManager::new();
     let (old, _) = attach(&m, Behavior::Normal);
     let lock = m.io_lock.lock().await;
-    let mut write = Box::pin(m.write("mock", b"OLD"));
-    let mut configure = Box::pin(m.configure("mock", Some(9600), None, None, None, None, None));
-    let mut send = Box::pin(m.send_file("mock", std::iter::once(Ok(vec![42])), 1, 0, None, None));
-    let mut read = Box::pin(m.read("mock", 1, 1, 0));
-    let mut exchange = Box::pin(m.exchange("mock", b"X", 1, 1, 0));
-    let mut expect = Box::pin(m.expect_send("mock", b"X", b"Y", expect_options(0)));
+    let mut write = Box::pin(request(&m).write(b"OLD"));
+    let mut configure = Box::pin(request(&m).configure(Some(9600), None, None, None, None, None));
+    let mut send = Box::pin(request(&m).send_chunks(std::iter::once(Ok(vec![42])), 1, 0, None));
+    let mut read = Box::pin(request(&m).read(1, 1, 0));
+    let mut exchange = Box::pin(request(&m).exchange(b"X", 1, 1, 0));
+    let mut expect = Box::pin(request(&m).expect_send(b"X", b"Y", expect_options(0)));
     poll_pending(write.as_mut()).await;
     poll_pending(configure.as_mut()).await;
     poll_pending(send.as_mut()).await;
@@ -254,7 +71,7 @@ async fn concurrent_closes_do_not_remove_a_new_session() {
     first.await.unwrap();
     let (new, _) = attach(&m, Behavior::Normal);
     assert!(second.await.is_err());
-    m.write("mock", b"ok").await.unwrap();
+    request(&m).write(b"ok").await.unwrap();
     assert_eq!(*new.lock().unwrap(), b"ok");
 }
 
@@ -267,7 +84,7 @@ async fn dropping_a_close_releases_its_claim() {
     poll_pending(closing.as_mut()).await;
     drop(closing);
     drop(lock);
-    assert_eq!(m.write("mock", b"ok").await.unwrap(), 2);
+    assert_eq!(request(&m).write(b"ok").await.unwrap(), 2);
 }
 
 #[tokio::test]
@@ -280,18 +97,11 @@ async fn failed_file_writes_report_accepted_bytes_and_completed_chunks() {
         (Behavior::FlushError, 4),
     ] {
         let (sent, _) = attach(&m, behavior);
-        let err = m
-            .send_file(
-                "mock",
-                std::iter::once(Ok(b"abcd".to_vec())),
-                4,
-                0,
-                None,
-                None,
-            )
+        let err = request(&m)
+            .send_chunks(std::iter::once(Ok(b"abcd".to_vec())), 4, 0, None)
             .await
             .unwrap_err();
-        assert!(err.contains(&format!("{accepted} 字节")), "{err}");
+        assert!(err.error.contains(&format!("{accepted} 字节")), "{err}");
         let p = m.available("mock").send;
         assert_eq!(p.sent_bytes, accepted);
         assert_eq!(sent.lock().unwrap().len() as u64, accepted);
@@ -305,14 +115,8 @@ async fn failed_file_writes_report_accepted_bytes_and_completed_chunks() {
 async fn dropping_a_sender_publishes_final_state() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
-    let mut tx = Box::pin(m.send_file(
-        "mock",
-        std::iter::once(Ok(b"abc".to_vec())),
-        3,
-        2000,
-        None,
-        None,
-    ));
+    let mut tx =
+        Box::pin(request(&m).send_chunks(std::iter::once(Ok(b"abc".to_vec())), 3, 2000, None));
     poll_pending(tx.as_mut()).await;
     assert!(m.available("mock").send.active);
     drop(tx);
@@ -327,7 +131,7 @@ async fn dropping_a_sender_publishes_final_state() {
 async fn continuous_send_still_services_cancellation() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
-    let mut tx = Box::pin(m.send_file("mock", (0..32).map(|_| Ok(vec![1])), 32, 0, None, None));
+    let mut tx = Box::pin(request(&m).send_chunks((0..32).map(|_| Ok(vec![1])), 32, 0, None));
     poll_pending(tx.as_mut()).await;
     assert!(m.cancel_send("mock").unwrap().active);
     let out = tx.await.unwrap();
@@ -340,11 +144,11 @@ async fn reply_failure_discloses_consumption() {
     let m = SerialManager::new();
     let (_, b) = attach(&m, Behavior::Error);
     b.push(b"READY_tail");
-    let err = m
-        .expect_send("mock", b"READY", b"Y", expect_options(0))
+    let err = request(&m)
+        .expect_send(b"READY", b"Y", expect_options(0))
         .await
         .unwrap_err();
-    assert!(err.contains("已消费 5 字节"), "{err}");
+    assert!(err.error.contains("已消费 5 字节"), "{err}");
     assert_eq!(b.take_all().0, b"_tail");
 }
 
@@ -352,7 +156,7 @@ async fn reply_failure_discloses_consumption() {
 async fn late_pattern_cannot_consume_or_reply() {
     let m = SerialManager::new();
     let (sent, b) = attach(&m, Behavior::Normal);
-    let mut wait = Box::pin(m.expect_send("mock", b"READY", b"Y", expect_options(5)));
+    let mut wait = Box::pin(request(&m).expect_send(b"READY", b"Y", expect_options(5)));
     poll_pending(wait.as_mut()).await;
     tokio::time::sleep(Duration::from_millis(15)).await;
     b.push(b"READY");
@@ -360,8 +164,8 @@ async fn late_pattern_cannot_consume_or_reply() {
     assert_eq!(out.reason, ExpectReason::Timeout);
     assert!(sent.lock().unwrap().is_empty());
     assert_eq!(b.stats().0, 5);
-    let out = m
-        .expect_send("mock", b"READY", b"Y", expect_options(0))
+    let out = request(&m)
+        .expect_send(b"READY", b"Y", expect_options(0))
         .await
         .unwrap();
     assert_eq!(out.reason, ExpectReason::Matched);
@@ -374,11 +178,11 @@ async fn concurrent_upload_invalidates_idle_observation() {
     for behavior in [Behavior::Append, Behavior::ClearThenAppend] {
         let (_, b) = attach(&m, behavior);
         b.push(b"OLD");
-        let out = m.read("mock", 0, 64, 500).await.unwrap();
+        let out = request(&m).read(0, 64, 500).await.unwrap();
         assert_eq!(out.reason, ReadReason::Idle);
         assert!(out.new_data_observed);
         assert_eq!(
-            out.data,
+            out.page.data,
             if behavior == Behavior::Append {
                 &b"OLDNEW"[..]
             } else {
@@ -392,19 +196,11 @@ async fn concurrent_upload_invalidates_idle_observation() {
 async fn configure_failure_retains_successfully_applied_values() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
-    let e = m
-        .configure(
-            "mock",
-            Some(9600),
-            Some(DataBits::Seven),
-            None,
-            None,
-            None,
-            None,
-        )
+    let e = request(&m)
+        .configure(Some(9600), Some(DataBits::Seven), None, None, None, None)
         .await
         .unwrap_err();
-    assert!(e.contains("uart_available"));
+    assert!(e.error.contains("uart_available"));
     let info = m.available("mock");
     assert_eq!(info.baudrate, Some(9600));
     assert_eq!(info.data_bits, Some(8));
@@ -447,10 +243,11 @@ async fn close_rejects_new_io_before_waiting_for_the_global_lock() {
     poll_pending(second.as_mut()).await;
     drop(first);
     // 另一份关闭请求仍有效，普通写入和关闭不存在的端口都应立即失败。
-    let error = tokio::time::timeout(Duration::from_secs(1), manager.write("mock", b"OLD"))
-        .await
+    let error = manager
+        .request("mock", CancellationToken::new())
+        .err()
         .unwrap()
-        .unwrap_err();
+        .error;
     assert!(error.contains("正在关闭"));
     assert!(
         tokio::time::timeout(Duration::from_secs(1), manager.close("absent"))
@@ -470,11 +267,11 @@ async fn file_error_after_a_complete_chunk_preserves_totals() {
     let manager = SerialManager::new();
     let (sent, _) = attach(&manager, Behavior::ShortThenError);
     let chunks = [Ok(b"ab".to_vec()), Ok(b"cd".to_vec())].into_iter();
-    let error = manager
-        .send_file("mock", chunks, 4, 0, None, None)
+    let error = request(&manager)
+        .send_chunks(chunks, 4, 0, None)
         .await
         .unwrap_err();
-    assert!(error.contains("累计驱动已接受 2 字节，完成 1 片"));
+    assert!(error.error.contains("累计驱动已接受 2 字节，完成 1 片"));
     let progress = manager.available("mock").send;
     assert_eq!((progress.sent_bytes, progress.chunks), (2, 1));
     assert_eq!(*sent.lock().unwrap(), b"ab");
@@ -490,17 +287,281 @@ async fn overflow_is_reported_without_advancing_on_a_pure_wait() {
         consume: false,
         ..expect_options(0)
     };
-    let miss = manager.expect("mock", None, b"Z", options).await.unwrap();
-    let hit = manager.expect("mock", None, b"A", options).await.unwrap();
-    assert_eq!((miss.matched, miss.overflow_delta), (false, 1));
-    assert_eq!((hit.matched, hit.overflow_delta), (true, 0));
-    let read = manager.read("mock", 500, 4, 0).await.unwrap();
+    let miss = request(&manager).expect(None, b"Z", options).await.unwrap();
+    let hit = request(&manager).expect(None, b"A", options).await.unwrap();
+    assert_eq!((miss.matched, miss.page.overflow_delta), (false, 1));
+    assert_eq!((hit.matched, hit.page.overflow_delta), (true, 0));
+    let read = request(&manager).read(500, 4, 0).await.unwrap();
     assert_eq!(read.reason, ReadReason::MaxBytes);
-    assert_eq!(read.data.len(), 128);
-    assert_eq!(read.overflow_delta, 1);
+    assert_eq!(read.page.data.len(), 128);
+    assert_eq!(read.page.overflow_delta, 1);
     assert!(!read.new_data_observed);
     assert_eq!(
-        manager.read("mock", 0, 4, 0).await.unwrap().overflow_delta,
+        request(&manager)
+            .read(0, 4, 0)
+            .await
+            .unwrap()
+            .page
+            .overflow_delta,
         0
     );
+}
+
+#[tokio::test]
+async fn impossible_pattern_rejected_before_any_write_or_consumption() {
+    let m = SerialManager::new();
+    let (sent, buf) = attach(&m, Behavior::Normal);
+    let pattern = [b'A'; 129];
+    buf.push(&pattern[..128]);
+    for ignore_ansi in [false, true] {
+        let options = ExpectOptions {
+            ignore_ansi,
+            ..expect_options(0)
+        };
+        assert!(
+            request(&m)
+                .expect(Some(b"GO"), &pattern, options)
+                .await
+                .is_err()
+        );
+        assert!(
+            request(&m)
+                .expect_send(&pattern, b"GO", options)
+                .await
+                .is_err()
+        );
+    }
+    assert!(sent.lock().unwrap().is_empty());
+    assert_eq!(buf.stats(), (128, 0));
+    assert!(
+        request(&m)
+            .expect(None, &pattern[..128], expect_options(0))
+            .await
+            .unwrap()
+            .matched
+    );
+}
+
+#[tokio::test]
+async fn exchange_read_failure_keeps_write_progress_and_rx() {
+    let m = SerialManager::new();
+    let (sent, buf) = attach(&m, Behavior::QueryError);
+    let failure = request(&m).exchange(b"GO", 0, 128, 30).await.unwrap_err();
+    assert_eq!(*sent.lock().unwrap(), b"GO");
+    assert_eq!(buf.take_all().0, b"OK");
+    assert!(failure.to_string().contains("2 字节"), "{failure}");
+    assert_eq!(
+        (failure.stage, failure.written, failure.consumed_bytes),
+        ("read", 2, 0)
+    );
+}
+
+#[tokio::test]
+async fn close_interrupts_pending_reply_without_consuming() {
+    let m = SerialManager::new();
+    let (sent, buf) = attach(&m, Behavior::Normal);
+    let mut pending = Box::pin(request(&m).expect_send(b"READY", b"YES", expect_options(5000)));
+    poll_pending(pending.as_mut()).await;
+    let mut close = Box::pin(m.close("mock"));
+    poll_pending(close.as_mut()).await;
+    buf.push(b"READY");
+    assert!(pending.await.is_err());
+    close.await.unwrap();
+    assert_eq!(buf.take_all().0, b"READY");
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_queue_releases_without_lock_or_progress_reset() {
+    let m = SerialManager::new();
+    let (sent, rx) = attach(&m, Behavior::Normal);
+    request(&m)
+        .send_chunks(std::iter::once(Ok(b"OLD".to_vec())), 3, 0, None)
+        .await
+        .unwrap();
+    rx.push(b"READY");
+    let lock = m.io_lock.lock().await;
+    let cancel = CancellationToken::new();
+    let op = || m.request("mock", cancel.clone()).unwrap();
+    let mut conf = Box::pin(op().configure(Some(9600), None, None, None, None, None));
+    let mut write = Box::pin(op().write(b"GO"));
+    let mut read = Box::pin(op().read(0, 1, 0));
+    let mut exchange = Box::pin(op().exchange(b"GO", 0, 1, 0));
+    let mut expect = Box::pin(op().expect(Some(b"GO"), b"READY", expect_options(0)));
+    let mut reply = Box::pin(op().expect_send(b"READY", b"YES", expect_options(0)));
+    let never_read = std::iter::from_fn(|| panic!("不能读取已取消的排队文件"));
+    let mut send = Box::pin(op().send_chunks(never_read, 8, 0, None));
+    poll_pending(conf.as_mut()).await;
+    poll_pending(write.as_mut()).await;
+    poll_pending(read.as_mut()).await;
+    poll_pending(exchange.as_mut()).await;
+    poll_pending(expect.as_mut()).await;
+    poll_pending(reply.as_mut()).await;
+    poll_pending(send.as_mut()).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for err in [
+            conf.await.unwrap_err(),
+            write.await.unwrap_err(),
+            read.await.unwrap_err(),
+            exchange.await.unwrap_err(),
+            expect.await.unwrap_err(),
+            reply.await.unwrap_err(),
+            send.await.unwrap_err(),
+        ] {
+            assert_eq!(
+                (err.stage, err.written, err.consumed_bytes),
+                ("prepare", 0, 0)
+            );
+            assert!(err.error.contains("取消"));
+        }
+    })
+    .await
+    .expect("取消不应等待锁释放");
+    drop(lock);
+    assert!(m.request("mock", cancel).is_err());
+    assert_eq!(*sent.lock().unwrap(), b"OLD");
+    assert_eq!(rx.take_all().0, b"READY");
+    let info = m.available("mock");
+    assert_eq!(info.baudrate, Some(DEFAULT_BAUDRATE));
+    assert_eq!(info.send.last_reason.as_deref(), Some("completed"));
+    assert_eq!((info.send.sent_bytes, info.send.chunks), (3, 1));
+}
+
+#[tokio::test]
+async fn cancelled_exchange_retains_late_bytes_and_discloses_prior_write() {
+    let m = SerialManager::new();
+    let (sent, rx) = attach(&m, Behavior::Normal);
+    let cancel = CancellationToken::new();
+    let mut op = Box::pin(
+        m.request("mock", cancel.clone())
+            .unwrap()
+            .exchange(b"GO", 0, 1, 5000),
+    );
+    poll_pending(op.as_mut()).await;
+    cancel.cancel();
+    rx.push(b"OK");
+    let err = op.await.unwrap_err();
+    assert_eq!((err.stage, err.written, err.consumed_bytes), ("read", 2, 0));
+    assert_eq!(request(&m).read(0, 1, 0).await.unwrap().page.data, b"OK");
+    assert_eq!(*sent.lock().unwrap(), b"GO");
+}
+
+#[tokio::test]
+async fn dropping_close_allows_new_requests_without_reviving_older_waiters() {
+    let m = SerialManager::new();
+    let (sent, rx) = attach(&m, Behavior::Normal);
+    let mut old = Box::pin(request(&m).expect_send(b"READY", b"OLD", expect_options(5000)));
+    poll_pending(old.as_mut()).await;
+    let mut close = Box::pin(m.close("mock"));
+    poll_pending(close.as_mut()).await;
+    drop(close);
+    rx.push(b"READY");
+    assert!(old.await.is_err());
+    request(&m)
+        .expect_send(b"READY", b"NEW", expect_options(0))
+        .await
+        .unwrap();
+    assert_eq!(*sent.lock().unwrap(), b"NEW");
+}
+
+#[tokio::test]
+async fn cancelled_active_file_preserves_progress_without_reading_next_chunk() {
+    let m = SerialManager::new();
+    let (sent, _) = attach(&m, Behavior::Normal);
+    let cancel = CancellationToken::new();
+    let chunks =
+        std::iter::once(Ok(b"ONE".to_vec())).chain(std::iter::from_fn(|| panic!("多读取了一片")));
+    let mut op = Box::pin(
+        m.request("mock", cancel.clone())
+            .unwrap()
+            .send_chunks(chunks, 6, 0, None),
+    );
+    poll_pending(op.as_mut()).await;
+    cancel.cancel();
+    let result = op.await.unwrap();
+    assert_eq!(result.reason, "cancelled");
+    assert_eq!((result.sent_bytes, result.chunks), (3, 1));
+    assert_eq!(*sent.lock().unwrap(), b"ONE");
+    assert!(!m.available("mock").send.active);
+}
+
+#[test]
+fn cancellation_after_short_write_prevents_the_next_driver_call() {
+    let m = SerialManager::new();
+    let (sent, _) = attach(&m, Behavior::ShortThenError);
+    let handle = m.ports.lock().unwrap()["mock"].port.clone();
+    let error = write_locked(&handle, b"ABCDE", || !sent.lock().unwrap().is_empty()).unwrap_err();
+    assert!(matches!(error, WriteFailure::Cancelled { accepted: 2 }));
+    assert_eq!(*sent.lock().unwrap(), b"AB");
+}
+
+#[tokio::test]
+async fn file_change_returns_failed_transfer_with_real_progress() {
+    use crate::sendfile::{ChunkIter, SendMode};
+    use std::fs::File;
+    use std::io::Write;
+    for mode in [SendMode::Text, SendMode::Base64] {
+        for grow in [false, true] {
+            let m = SerialManager::new();
+            let (sent, _) = attach(&m, Behavior::Normal);
+            let path = std::env::temp_dir().join(format!(
+                "ser2mcp-change-{}-{mode:?}-{grow}",
+                std::process::id()
+            ));
+            let mut writer = File::create_new(&path).unwrap();
+            writer.write_all(b"ABCDEFGH").unwrap();
+            let chunks = ChunkIter::new(File::open(&path).unwrap(), mode, 4, 8);
+            let mut sending = Box::pin(request(&m).send_file(chunks, 0, None));
+            poll_pending(sending.as_mut()).await;
+            assert_eq!(m.available("mock").send.chunks, 1);
+            if grow {
+                writer.write_all(b"IJKL").unwrap();
+            } else {
+                writer.set_len(4).unwrap();
+            }
+            drop(writer);
+            let err = sending.await.unwrap_err();
+            std::fs::remove_file(path).unwrap();
+            let progress = m.available("mock").send;
+            assert_eq!(err.stage, "file_read");
+            assert_eq!(progress.last_reason.as_deref(), Some("error"));
+            assert!(!progress.active);
+            assert_eq!(err.written, progress.sent_bytes);
+            assert_eq!(err.chunks, Some(progress.chunks));
+            let expected: &[u8] = match (mode, grow) {
+                (SendMode::Text, true) => b"ABCDEFGH",
+                (SendMode::Text, false) => b"ABCD",
+                (SendMode::Base64, true) => b"QUJDREVG",
+                (SendMode::Base64, false) => b"QUJD",
+            };
+            assert_eq!(err.written, expected.len() as u64);
+            assert_eq!(*sent.lock().unwrap(), expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn changed_file_while_queued_never_submits_first_chunk() {
+    use crate::sendfile::{ChunkIter, SendMode};
+    use std::fs::File;
+    let m = SerialManager::new();
+    let (sent, _) = attach(&m, Behavior::Normal);
+    let path = std::env::temp_dir().join(format!("ser2mcp-queued-change-{}", std::process::id()));
+    let writer = File::create_new(&path).unwrap();
+    writer.set_len(8).unwrap();
+    let chunks = ChunkIter::new(File::open(&path).unwrap(), SendMode::Text, 4, 8);
+    let lock = m.io_lock.lock().await;
+    let mut sending = Box::pin(request(&m).send_file(chunks, 0, None));
+    poll_pending(sending.as_mut()).await;
+    writer.set_len(12).unwrap();
+    drop(writer);
+    drop(lock);
+    let error = sending.await.unwrap_err();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        (error.stage, error.written, error.chunks),
+        ("file_read", 0, Some(0))
+    );
+    assert!(sent.lock().unwrap().is_empty());
 }

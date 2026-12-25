@@ -40,8 +40,9 @@ async fn pty_utf8_reply_and_reader_reclamation() {
     let data = "\x1b[32m完成\x1b[0m READY";
     peer.write_all(data.as_bytes()).unwrap();
     let result = manager
+        .request(&name, Default::default())
+        .unwrap()
         .expect_send(
-            &name,
             "完成 READY".as_bytes(),
             b"ACK",
             ExpectOptions {
@@ -54,7 +55,7 @@ async fn pty_utf8_reply_and_reader_reclamation() {
         .await
         .unwrap();
     assert!(result.matched);
-    assert_eq!(result.data, data.as_bytes());
+    assert_eq!(result.page.data, data.as_bytes());
     let mut reply = [0; 3];
     peer.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, b"ACK");
