@@ -8,6 +8,7 @@
 //! 并发模型：`RingBuf` 内部用 `std::sync::Mutex` 保护环形区，
 //! 写入后通过 `tokio::sync::Notify` 唤醒等待中的读取者。
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ pub const MAX_PATTERN_SIZE: usize = 64 * 1024;
 /// 环形缓冲（线程安全包装）。
 #[derive(Debug)]
 pub struct RingBuf {
+    // 缓存匹配失败时仅保留身份。缓冲释放后，复用相同地址的新缓冲也不会误用缓存。
+    identity: Arc<()>,
     inner: Mutex<RingBuffer>,
     notify: Notify,
 }
@@ -31,6 +34,7 @@ impl RingBuf {
     pub fn new(capacity: usize) -> Arc<Self> {
         let capacity = capacity.clamp(1, MAX_BUFFER_SIZE);
         Arc::new(Self {
+            identity: Arc::new(()),
             inner: Mutex::new(RingBuffer::new(capacity)),
             notify: Notify::new(),
         })
@@ -153,18 +157,18 @@ impl RingBuf {
     }
 
     /// 同一轮 expect 的多次查找共用 KMP 前缀表，命中与消费仍在同一临界区。
-    pub(crate) fn find_and_take_prepared<'a>(
-        &'a self,
-        prepared: &mut PreparedPattern<'a>,
+    pub(crate) fn find_and_take_prepared(
+        &self,
+        prepared: &mut PreparedPattern<'_>,
         consume: bool,
     ) -> (Option<usize>, Vec<u8>, u64) {
         self.find_and_take_before(prepared, consume, None, || false)
     }
 
     /// 截止时间在缓冲锁内检查。即使等待锁或查找期间到期，也不能消费数据或触发回复。
-    pub(crate) fn find_and_take_before<'a>(
-        &'a self,
-        prepared: &mut PreparedPattern<'a>,
+    pub(crate) fn find_and_take_before(
+        &self,
+        prepared: &mut PreparedPattern<'_>,
         consume: bool,
         deadline: Option<Instant>,
         stopped: impl Fn() -> bool,
@@ -176,15 +180,20 @@ impl RingBuf {
         }
         // 清空和消费会使长度减小，写入（包括满缓冲覆盖）一定推进版本。
         // 不同缓冲可能有相同的长度和版本，缓存只对上次检查的缓冲有效。
-        let unchanged = prepared.last_miss.is_some_and(|(buffer, len, revision)| {
-            std::ptr::eq(self, buffer) && inner.len == len && inner.write_revision == revision
-        });
+        let unchanged = prepared
+            .last_miss
+            .as_ref()
+            .is_some_and(|(id, len, revision)| {
+                Arc::ptr_eq(&self.identity, id)
+                    && inner.len == *len
+                    && inner.write_revision == *revision
+            });
         if unchanged {
             return (None, Vec::new(), inner.overflow_total);
         }
 
         let Some((start, end)) = prepared.search(&inner) else {
-            prepared.last_miss = Some((self, inner.len, inner.write_revision));
+            prepared.last_miss = Some((self.identity.clone(), inner.len, inner.write_revision));
             return (None, Vec::new(), inner.overflow_total);
         };
         prepared.last_miss = None;
@@ -327,16 +336,22 @@ impl RingBuffer {
 
 /// 单次 expect 的搜索状态。模式和水位固定，未命中时记住同一缓冲的状态。
 pub(crate) struct PreparedPattern<'a> {
-    pattern: &'a [u8],
+    pattern: Cow<'a, [u8]>,
     prefix: Vec<usize>,
     ignore_ansi: bool,
     min_position: Option<u64>,
-    last_miss: Option<(&'a RingBuf, usize, u64)>,
+    end_position: Option<u64>,
+    last_miss: Option<(Arc<()>, usize, u64)>,
     visible_positions: VecDeque<usize>,
 }
 
 impl<'a> PreparedPattern<'a> {
-    pub(crate) fn new(pattern: &'a [u8], ignore_ansi: bool, min_position: Option<u64>) -> Self {
+    pub(crate) fn new(
+        pattern: impl Into<Cow<'a, [u8]>>,
+        ignore_ansi: bool,
+        min_position: Option<u64>,
+    ) -> Self {
+        let pattern = pattern.into();
         // 公开的 RingBuf API 也可能直接收到超长模式，不为它分配前缀表。
         let len = if pattern.len() <= MAX_PATTERN_SIZE {
             pattern.len()
@@ -360,22 +375,31 @@ impl<'a> PreparedPattern<'a> {
             prefix,
             ignore_ansi,
             min_position,
+            end_position: None,
             last_miss: None,
             visible_positions: VecDeque::with_capacity(if ignore_ansi { len } else { 0 }),
         }
     }
 
+    /// 零超时只检查探测时已有的字节。绝对上界在环绕覆盖和 clear 后仍有效。
+    pub(crate) fn before(mut self, end: u64) -> Self {
+        self.end_position = Some(end);
+        self.last_miss = None;
+        self
+    }
+
     /// 返回原始字节在当前未读区中的半开区间。
     fn search(&mut self, inner: &RingBuffer) -> Option<(usize, usize)> {
         let buffer_start = inner.write_position.saturating_sub(inner.len as u64);
-        let start = self.min_position.map_or(0, |position| {
-            position.saturating_sub(buffer_start).min(inner.len as u64) as usize
-        });
+        let relative =
+            |position: u64| position.saturating_sub(buffer_start).min(inner.len as u64) as usize;
+        let start = self.min_position.map_or(0, relative);
+        let end = self.end_position.map_or(inner.len, relative);
         let len = self.pattern.len();
         if len == 0 {
             return Some((start, start));
         }
-        if len > MAX_PATTERN_SIZE || len > inner.len - start {
+        if len > MAX_PATTERN_SIZE || len > end.saturating_sub(start) {
             return None;
         }
 
@@ -390,7 +414,7 @@ impl<'a> PreparedPattern<'a> {
         };
         let mut matched = 0;
         if !self.ignore_ansi {
-            for pos in start..inner.len {
+            for pos in start..end {
                 if self.advance(&mut matched, byte_at(pos)) {
                     return Some((pos + 1 - len, pos + 1));
                 }
@@ -402,14 +426,14 @@ impl<'a> PreparedPattern<'a> {
         let mut state = AnsiState::Ground;
         let mut utf8_end = 0;
         self.visible_positions.clear();
-        for pos in 0..inner.len {
+        for pos in 0..end {
             let byte = byte_at(pos);
             let visible = if pos < utf8_end {
                 // 合法字符的续字节不可当作独立 C1，也不能提前结束 OSC/DCS。
                 matches!(state, AnsiState::Ground)
             } else {
                 if (0xc2..=0xf4).contains(&byte) {
-                    utf8_end = pos + utf8_width(byte, pos, inner.len, byte_at);
+                    utf8_end = pos + utf8_width(byte, pos, end, byte_at);
                 }
                 state.visible(byte)
             };

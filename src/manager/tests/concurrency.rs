@@ -3,6 +3,24 @@ use super::*;
 use crate::manager::mock::attach_named;
 use tokio::time::timeout;
 
+async fn hold_delivery(held: Arc<Mutex<Delivery>>) -> impl FnOnce() {
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let holder = std::thread::spawn(move || {
+        let _lock = held.lock().unwrap();
+        started.send(()).unwrap();
+        assert_ne!(
+            wait.recv_timeout(Duration::from_secs(8)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+    });
+    ready.await.unwrap();
+    move || {
+        release.send(()).unwrap();
+        holder.join().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn same_session_retains_fifo_when_polled_backwards_and_one_waiter_cancels() {
     let m = SerialManager::new();
@@ -87,15 +105,7 @@ async fn delayed_status_sampling_never_holds_the_registry_or_a_driver() {
         (active.state.delivery.clone(), Arc::downgrade(&active.port))
     };
     // 用独立线程占住交付锁，模拟 A 正在扫描较长的上行缓冲。
-    let (release, wait) = std::sync::mpsc::channel();
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let held = delivery.clone();
-    let holder = std::thread::spawn(move || {
-        let _lock = held.lock().unwrap();
-        started.send(()).unwrap();
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
-    });
-    ready.await.unwrap();
+    let release = hold_delivery(delivery.clone()).await;
     let before = Arc::strong_count(&delivery);
     let observer = m.clone();
     let status = tokio::spawn(async move { observer.available_async("mock").await.unwrap() });
@@ -114,8 +124,7 @@ async fn delayed_status_sampling_never_holds_the_registry_or_a_driver() {
     })
     .await
     .expect("采样 A 的状态不得影响端口表、B 或驱动回收");
-    release.send(()).unwrap();
-    holder.join().unwrap();
+    release();
     let old = status.await.unwrap();
     assert_eq!(old.port.as_deref(), Some("mock"));
     assert_eq!(*other.lock().unwrap(), b"B");
@@ -218,23 +227,124 @@ async fn abandoned_clear_cannot_discard_bytes_after_the_delivery_lock_is_release
     let (_, rx) = attach(&m, Behavior::Normal);
     rx.push(b"KEEP");
     let delivery = m.state("mock").unwrap().delivery;
-    let (release, wait) = std::sync::mpsc::channel();
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let held = delivery.clone();
-    let holder = std::thread::spawn(move || {
-        let _lock = held.lock().unwrap();
-        started.send(()).unwrap();
-        wait.recv_timeout(Duration::from_secs(5)).unwrap();
-    });
-    ready.await.unwrap();
+    let release = hold_delivery(delivery.clone()).await;
     let baseline = Arc::strong_count(&delivery);
     let owner = m.clone();
     let clear = tokio::spawn(async move { request(&owner).clear_async().await });
     mock::wait_until(|| Arc::strong_count(&delivery) > baseline).await;
     clear.abort();
     assert!(clear.await.unwrap_err().is_cancelled());
-    release.send(()).unwrap();
-    holder.join().unwrap();
+    release();
     mock::wait_until(|| Arc::strong_count(&delivery) == baseline - 1).await;
     assert_eq!(rx.take_all().0, b"KEEP");
+}
+
+#[tokio::test]
+async fn large_ansi_scan_and_reply_do_not_stall_another_port_or_leak_bytes() {
+    const PREFIX: usize = 1024 * 1024;
+    let m = SerialManager::new();
+    let (a, rx) = attach_named(&m, "mock", Behavior::Normal, PREFIX + 64);
+    let (b, other) = attach_named(&m, "B", Behavior::Normal, 64);
+    let options = ExpectOptions {
+        ignore_ansi: true,
+        ..expect_options(30_000)
+    };
+    let mut pending = Box::pin(
+        request(&m)
+            .page_size(PageSize::try_from(8).unwrap())
+            .expect_send(b"READY", b"ACK", options),
+    );
+    // 先等待输入，再精确暂停 A 获取匹配和快照所需的交付锁。
+    poll_pending(pending.as_mut()).await;
+    let release = hold_delivery(m.state("mock").unwrap().delivery).await;
+    let marker = b"RE\x1b[32mADY";
+    let mut data = vec![b'x'; PREFIX];
+    data.extend_from_slice(marker);
+    data.extend_from_slice(b"tail");
+    rx.push(&data);
+    poll_pending(pending.as_mut()).await;
+    other.push(b"READY");
+    let out = timeout(
+        Duration::from_secs(3),
+        m.request("B", Default::default())
+            .unwrap()
+            .expect_send(b"READY", b"B", options),
+    )
+    .await
+    .expect("B 不应等待 A 的交付锁")
+    .unwrap();
+    assert!(out.matched);
+    assert_eq!(out.page.data, b"READY");
+    assert_eq!(*b.lock().unwrap(), b"B");
+    assert!(a.lock().unwrap().is_empty());
+    release();
+    let out_a = timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out_a.matched);
+    let page = out_a.page.snapshot.unwrap();
+    assert_eq!(page.total_bytes, PREFIX + marker.len());
+    assert_eq!(page.next_offset, 8);
+    assert_ne!(page.id, out.page.snapshot.unwrap().id);
+    assert_eq!(*a.lock().unwrap(), b"ACK");
+    assert_eq!(rx.take_all().0, b"tail");
+}
+
+#[test]
+fn zero_timeout_never_replies_to_bytes_arriving_in_the_blocking_pool_queue() {
+    // 只有一个阻塞线程，先占住它，确保调用方已经提交检查、后台还没有读到缓冲。
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        for ansi in [false, true] {
+            for (original, late, clear, capacity, matched, tail) in [
+                ("OLD", "READY", false, 16, false, "OLDREADY"),
+                ("REA", "DY", false, 16, false, "READY"),
+                ("older", "READY", false, 5, false, "READY"),
+                ("older", "READY", true, 16, false, "READY"),
+                ("xxREADY", "++", false, 7, true, "++"),
+            ] {
+                let m = SerialManager::new();
+                let (tx, rx) = attach_named(&m, "mock", Behavior::Normal, capacity);
+                rx.push(original.as_bytes());
+                let (entered, ready) = tokio::sync::oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                let holder = tokio::task::spawn_blocking(move || {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+                ready.await.unwrap();
+                let opts = ExpectOptions {
+                    ignore_ansi: ansi,
+                    ..expect_options(0)
+                };
+                let mut probe = Box::pin(request(&m).expect_send(b"READY", b"!", opts));
+                poll_pending(probe.as_mut()).await;
+                if clear {
+                    request(&m).clear().unwrap();
+                }
+                rx.push(late.as_bytes());
+                release.send(()).unwrap();
+                holder.await.unwrap();
+                let result = timeout(Duration::from_secs(3), probe)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    result.matched, matched,
+                    "original={original}, late={late}, clear={clear}, ansi={ansi}"
+                );
+                assert_eq!(result.written, usize::from(matched));
+                assert_eq!(
+                    *tx.lock().unwrap(),
+                    if matched { &b"!"[..] } else { &b""[..] }
+                );
+                assert_eq!(rx.take_all().0, tail.as_bytes());
+            }
+        }
+    });
 }

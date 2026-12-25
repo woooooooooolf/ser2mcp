@@ -105,10 +105,10 @@ impl ReceiveContext {
     }
 
     /// 读错一旦可见就不再认领新的匹配，原始字节仍可用 uart_read 排空。
-    fn try_match<'a>(
-        &'a self,
+    fn try_match(
+        &self,
         request: &RequestControl,
-        prepared: &mut PreparedPattern<'a>,
+        prepared: &mut PreparedPattern<'_>,
         options: ExpectOptions,
         deadline: Option<Instant>,
         source: &'static str,
@@ -170,6 +170,44 @@ impl ReceiveContext {
             };
             failure(e.at(stage))
         })
+    }
+}
+
+/// 跨多次输入通知复用一次搜索的前缀表和未命中缓存。
+struct Matcher {
+    prepared: PreparedPattern<'static>,
+    options: ExpectOptions,
+    deadline: Option<Instant>,
+    reply: Option<Vec<u8>>,
+}
+
+impl Matcher {
+    /// 在同一个工作任务中完成匹配与可选回复。驱动调用前已释放交付锁和缓冲锁。
+    fn scan(
+        &mut self,
+        io: &ReceiveContext,
+        control: &RequestControl,
+    ) -> Result<Option<(ReceivePage, usize)>, IoError> {
+        let source = if self.reply.is_some() {
+            "uart_expect_send"
+        } else {
+            "uart_expect"
+        };
+        let Some(page) = io.try_match(
+            control,
+            &mut self.prepared,
+            self.options,
+            self.deadline,
+            source,
+        ) else {
+            return Ok(None);
+        };
+        // 回复失败时先恢复快照的未交付位置，后续同口读取才可入场。
+        let written = match self.reply.as_deref() {
+            Some(data) => io.reply(control, data, &page)?,
+            None => 0,
+        };
+        Ok(Some((page, written)))
     }
 }
 
@@ -371,7 +409,7 @@ impl PortRequest<'_> {
             MatchScope::Buffer => None,
             MatchScope::New => Some(io.buffer.write_position()),
         };
-        let (op, (min_position, mut written)) = if let Some(data) = send {
+        let (mut op, (min_position, mut written)) = if let Some(data) = send {
             let data = data.to_vec();
             op.run(ErrorStage::Write, move |io, control| {
                 control.ensure_writable()?;
@@ -384,26 +422,44 @@ impl PortRequest<'_> {
             let position = watermark(&op.state);
             (op, (position, 0))
         };
-        let source = if reply.is_some() {
-            "uart_expect_send"
-        } else {
-            "uart_expect"
-        };
         let timeout = Duration::from_millis(options.timeout_ms);
         let start = Instant::now();
-        // 零超时保留一次即时查找。一般查找在缓冲锁内再次复核截止和断开状态。
-        let deadline = if timeout.is_zero() {
-            None
-        } else {
-            start.checked_add(timeout)
+        // 零超时只查一次。扫描可能需要等待阻塞线程，不能让后来到达的字节触发回复。
+        let end = timeout.is_zero().then(|| op.state.buffer.write_position());
+        let prepared = PreparedPattern::new(pattern.to_vec(), options.ignore_ansi, min_position);
+        let (prepared, deadline) = match end {
+            Some(position) => (prepared.before(position), None),
+            None => (prepared, start.checked_add(timeout)),
         };
-        let mut prepared = PreparedPattern::new(pattern, options.ignore_ansi, min_position);
-        let (io, request) = (&op.state, &op.control);
-        let (page, reason) = loop {
-            request.check().map_err(|e| IoError::read(e, written))?;
-            if let Some(page) = io.try_match(request, &mut prepared, options, deadline, source) {
-                break (page, ExpectReason::Matched);
+        let mut matcher = Matcher {
+            prepared,
+            options,
+            deadline,
+            reply: reply.map(<[u8]>::to_vec),
+        };
+        let (mut page, reason) = loop {
+            op.control.check().map_err(|e| IoError::read(e, written))?;
+            if op.state.buffer.stats().0 != 0 {
+                let hit;
+                (op, (matcher, hit)) = op
+                    .run(ErrorStage::Read, move |io, control| {
+                        let hit = matcher.scan(io, control)?;
+                        Ok((matcher, hit))
+                    })
+                    .await
+                    .map_err(|error| {
+                        if error.stage == ErrorStage::Read {
+                            IoError::read(error, written)
+                        } else {
+                            error
+                        }
+                    })?;
+                if let Some((page, replied)) = hit {
+                    written += replied;
+                    break (page, ExpectReason::Matched);
+                }
             }
+            let (io, request) = (&op.state, &op.control);
             request.check().map_err(|e| IoError::read(e, written))?;
             if request.status.is_failed() {
                 ReceiveContext::wait_for_tail(request, timeout.saturating_sub(start.elapsed()))
@@ -420,20 +476,6 @@ impl PortRequest<'_> {
                 .map_err(|e| IoError::read(e, written))?;
         };
         let matched = reason == ExpectReason::Matched;
-        let (op, mut page) = if matched && let Some(data) = reply {
-            let data = data.to_vec();
-            // 回复失败时先恢复快照的未交付位置，后续同口读取才可入场。
-            let (op, (n, page)) = op
-                .run(ErrorStage::Reply, move |io, control| {
-                    let n = io.reply(control, &data, &page)?;
-                    Ok((n, page))
-                })
-                .await?;
-            written = n;
-            (op, page)
-        } else {
-            (op, page)
-        };
         let (read_error, draining) = op.state.finish(&op.control, &mut page);
         Ok(ExpectOutcome {
             matched,
