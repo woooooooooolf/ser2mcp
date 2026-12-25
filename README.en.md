@@ -8,7 +8,7 @@
 
 ser2mcp is a local UART serial-port MCP server. It exposes port discovery, configuration, I/O, output matching, and file sending as standard MCP tools for AI clients that support stdio MCP servers.
 
-**Version note**　Check `tools/list` on the running server. Builds with `uart_read.limit_bytes` support paging and draining after a disconnect. Builds with `uart_send_file.expected_raw_bytes` support source length checks. Prebuilt V1.0.2 programs lack both extensions. Omit those arguments on older builds, reduce large output on the device, and verify actual writes after cancellation or timeout.
+**Version note**　Source builds use `Ser2McpResponseV1`. Prebuilt V1.0.2 programs use the previous interface. Check `outputSchema.title` in `tools/list` and use the SKILLs from the matching build. The development and prebuilt programs may report the same package version.
 
 ## Core Capabilities
 
@@ -54,7 +54,7 @@ The repository root contains `reasonix-plugin.json`; `bin/` contains prebuilt fi
 
 > Install the ser2mcp plugin package from https://github.com/woooooooooolf/ser2mcp. Use install_source with kind="auto" (or "plugin").
 
-Verify the installation with `uart_list_ports`. A successful `{"ports":[]}` response still means the server is working; no serial ports are currently enumerable. For offline installation, download the complete source repository and pass the repository directory to `install_source` as a local path.
+Verify the installation with `uart_list_ports`. An empty `result.ports` array (`ports` on V1.0.2) is a valid result when no ports are enumerable. For offline installation, download the complete source repository and pass the repository directory to `install_source` as a local path.
 
 ### DeepSeek-Harness Integration
 
@@ -68,7 +68,7 @@ The Agent should follow the configuration and directory conventions of the insta
 
 The root `marketplace.json` exposes this repository as a ZCode plugin marketplace, with the plugin manifest at `.zcode-plugin/plugin.json`. In ZCode, open **Settings → Plugins**, choose **Create → Add Marketplace**, enter the full repository URL `https://github.com/woooooooooolf/ser2mcp`, then install and enable `ser2mcp`.
 
-Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify with `uart_list_ports`; a successful `{"ports":[]}` response still means the server is working, with no serial ports currently enumerable. For offline installation, add the repository directory as a local marketplace source.
+Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify with `uart_list_ports`; an empty `result.ports` array (`ports` on V1.0.2) is valid when no ports are enumerable. For offline installation, add the repository directory as a local marketplace source.
 
 ## Tools
 
@@ -87,6 +87,19 @@ Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify wit
 
 Every tool except `uart_list_ports` and `uart_send_estimate` requires `port`. The port name (for example, `COM3` or `/dev/ttyUSB0`) is the handle. Ordinary I/O, configuration, expect, and close operations share a global I/O lock; they queue during file sending, while `uart_available` / `uart_clear` remain concurrent. If the host permits concurrent calls, or a later task can still access the same service, `uart_send_cancel` can request cancellation of an active transfer.
 
+## MCP contract
+
+All 14 tools publish an `inputSchema`, an `outputSchema` and operation hints. Handle JSON-RPC protocol errors first, then inspect `structuredContent` on the MCP result. See the [contract reference and error codes](docs/MCP_CONTRACT.md).
+
+| Tool response | Payload | What to check |
+|---|---|---|
+| `isError=false`, `ok=true` | `result` | Inspect `reason`, `matched`, `read_error` and actual progress |
+| `isError=true`, `ok=false` | `error` | Use `code` for the cause, `stage` for the operation and `field` for the argument |
+
+For example, `uart_list_ports` can return `{"ok":true,"result":{"ports":[]}}`. Result fields below are relative to `result`. Failure fields are relative to `error`. Unknown tools and malformed protocol requests still use JSON-RPC errors.
+
+Use exact, lowercase enum values. Omit unused arguments. Unknown fields and explicit `null` are rejected. Supply at least one setting to `uart_configure`. Hex groups must contain complete bytes, so `0x1 0x2` is invalid. For snapshot reads use `port`, `snapshot_id` and `offset`, optionally with `limit_bytes` and `read_mode`.
+
 ## AI Usage Guides
 
 The repository includes two portable Agent Skills:
@@ -99,6 +112,7 @@ Reasonix and ZCode install both SKILLs with the plugin. Claude Code, Codex, and 
 Important semantic boundaries:
 
 - `max_bytes` triggers capture for `uart_read` and `uart_exchange`. `limit_bytes` caps the raw bytes returned per page. Continue with `uart_read`.
+- Open, configure and status results include `input_discarded` and `discard_error`. A failed attempt to clear driver input leaves the session open. Check for stale prompts before enabling automatic replies.
 - `read_timeout_ms` configures low-level serial timeouts. Its effects depend on the platform and driver. Use `timeout_ms` on read or expect tools to control how long to wait for a reply.
 - `reason="idle"` only means that the byte stream became quiet; it does not mean that a command completed. Use `uart_expect` when a prompt or end marker is available.
 - `uart_exchange` returns pre-existing buffered data, but idle or byte-threshold completion is not allowed until at least one new ingress batch is observed after the current write.
@@ -131,8 +145,8 @@ For example, an exchange that receives 12000 bytes returns `offset=0`, `bytes=81
 {"port":"COM3","snapshot_id":"123-4","offset":8192,"read_mode":"hex"}
 ```
 
-- A plain `uart_read` with just `port` serves pending pages first, with `reason="page"` while connected or `reason="device_error"` after a disconnect. Use offsets and byte counts in either case. Retrieving pages does not touch the device or resend commands. A new exchange or expect with pages still outstanding returns `stage="snapshot_pending"` before writing.
-- Only the latest nonempty capture is retained per port, including single-page results and final pages. For recovery, record `uart_available.snapshot.id` before issuing a command. After losing a response, check that the ID changed and verify `source` and `total_bytes`. An unmatched wait, an empty timeout or `consume=false` retains the old ID. A snapshot alone cannot confirm matching or write progress. Start at the first byte missing locally. Advance by `offset + bytes` until `total_bytes`. The server's `next_offset` tracks the longest contiguous prefix it has returned. You cannot skip undelivered bytes. Stale IDs or invalid offsets return `stage="snapshot"` without falling back to live data.
+- A plain `uart_read` with just `port` serves pending pages first, with `reason="page"` while connected or `reason="device_error"` after a disconnect. Use offsets and byte counts in either case. Retrieving pages does not touch the device or resend commands. A new exchange or expect with pages still outstanding returns `code="snapshot_pending"` before writing.
+- Only the latest nonempty capture is retained per port, including single-page results and final pages. For recovery, record `uart_available.snapshot.id` before issuing a command. After losing a response, check that the ID changed and verify `source` and `total_bytes`. An unmatched wait, an empty timeout or `consume=false` retains the old ID. A snapshot alone cannot confirm matching or write progress. Start at the first byte missing locally. Advance by `offset + bytes` until `total_bytes`. The server's `next_offset` tracks the longest contiguous prefix it has returned. You cannot skip undelivered bytes. Stale IDs or invalid offsets return `code="invalid_snapshot"` without falling back to live data.
 - `buffered_bytes` combines `snapshot.remaining_bytes` with the live backlog and can exceed `buffer_size`. A fresh capture accounts for its overflow once. Top-level `overflow_delta` is zero on continuation and replay. Snapshot counters preserve the original `overflow_delta` and `overflow_total`, so do not add them across pages.
 - `read_mode="text"` may fall back to `mode="hex"` on an individual page, including at split UTF-8 boundaries. `text-escaped` escapes each page independently. For byte-exact recovery, decode each hex page before joining the bytes. Matching uses the full pattern. The `pattern` echo previews up to 256 UTF-8 bytes, with `pattern_truncated` and the decoded `pattern_bytes` count.
 - A new nonempty capture, clear, close or process exit invalidates the old ID. `uart_clear` discards the live buffer and snapshot. `cleared` counts unread bytes only. If an automatic reply fails, check the error's `snapshot` to recover the prefix without triggering another reply.
@@ -144,14 +158,14 @@ For example, an exchange that receives 12000 bytes returns `offset=0`, `bytes=81
 - The development build binds a file transfer to its port session before opening the file, then checks that session again after acquiring the I/O lock. Reopening a port under the same name cannot redirect a pending transfer. `uart_send_cancel` targets active transfers only.
 - Once received, MCP `notifications/cancelled` interrupts that request's queue and input waits, including an automatic reply still waiting for its trigger. `uart_close` also wakes waiters on the target port. Writes already submitted to the driver cannot be undone. Active transfers stop at checkpoints. A client timeout does not guarantee cancellation was delivered. Cancelled calls may have no response. Check device state before retrying.
 - Both expect tools reject a pattern outside `1..=min(65536, buffer_size)` decoded bytes before writing anything. With ANSI filtering, the actual stream may need additional room for control sequences.
-- Execution errors for I/O, matching, configuration and file sending include `stage`, `written` and `consumed_bytes`. For example, `stage="read", written=2` on `uart_exchange` means the driver accepted two bytes before a read failure. Peer delivery remains unknown. Never infer zero progress from a missing result or a validation message.
+- Every execution error has `code`, `stage`, `message`, `field`, `written`, `consumed_bytes`, `chunks` and `snapshot`. Fields without applicable details are null. For example, `stage="read", written=2` on `uart_exchange` means the driver accepted two bytes before a read failure. Peer delivery remains unknown. Never infer zero progress from a missing result or a validation message.
 - For a stable source file, pass `uart_send_estimate.file_size` as `uart_send_file.expected_raw_bytes`, even for base64. A mismatch at open prevents any transmission. The initial raw length bounds the stream. Early EOF or a detected length change is an error. A `prepare` failure leaves the previous progress record intact. Mid-transfer errors report total accepted output in `written` and flushed chunks in `chunks`. Verify a peer hash to catch same-length edits. Plan a receiver timeout and terminal recovery for length-based receivers.
 
 Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](examples/loopback.rs).
 
-For receive actions in `scripts/mcp_cli.py`, enable `"follow_pages": true` only on builds with paging, for example `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`. By default only one page is printed. When enabled, the script reads to the end of this snapshot in the same process, prints one JSON line per page and labels continuations `uart_read`. It does not fetch the next live batch. Each request has its own timeout. A tool error or invalid page stops the sequence.
+For receive actions in `scripts/mcp_cli.py`, enable `"follow_pages": true` on builds advertising `Ser2McpResponseV1`, for example `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`. By default only one page is printed. When enabled, the script reads to the end of this snapshot in the same process, prints one JSON line per page and labels continuations `uart_read`. It does not fetch the next live batch. Each request has its own timeout. A tool error or invalid page stops the sequence.
 
-When a client-side wait expires, `scripts/mcp_cli.py` attempts MCP cancellation, stops the action sequence and exits with code 1. Normal tool results with `reason="timeout"` or `matched=false` do not stop the sequence. Check the match before sending any data that depends on a readiness marker.
+The current CLI checks the contract of all required tools before the first action. Contract mismatches, protocol or tool errors, invalid pages and client timeouts stop the sequence and exit with code 1. A timeout also triggers a cancellation attempt. Normal results with `reason="timeout"`, `reason="device_error"` or `matched=false` do not stop the sequence. Check the match before sending any data that depends on a readiness marker.
 
 ## Validation and Development
 
@@ -166,7 +180,7 @@ cargo doc --locked --no-deps
 
 The Python tests use only the standard library. On Windows, substitute `python` for `python3` if needed.
 
-On Linux, `cargo test` also covers PTY hangups, a 3 MiB exchange over stdio and a software loopback. These tests do not access physical devices.
+On Linux, `cargo test` also covers PTY hangups, a 3 MiB exchange over stdio and a software loopback. Build `target/debug/ser2mcp` before running the Python suite to exercise CLI paging and abort behavior over a real PTY. These tests do not access physical devices.
 
 Use a physical TX-RX loopback for hardware validation.
 

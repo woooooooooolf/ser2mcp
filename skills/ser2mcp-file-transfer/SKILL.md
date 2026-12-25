@@ -7,12 +7,16 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 ## 确认服务能力
 
-先看当前连接的 `tools/list`。若 `uart_send_file` 声明 `expected_raw_bytes`，使用下文的长度保护、文件准备阶段的连接绑定与结构化错误进度。V1.0.2 预编译程序没有该字段，使用它时必须在所有示例中省略 `expected_raw_bytes`，自行确保源文件稳定，禁止在文件准备期间关闭并重开端口。旧程序只按实际 EOF 发送，不能假定它会拦截长度变化。不要仅凭开发构建的版本号判断能力。
+先看当前连接的 `tools/list`。新版工具的 `outputSchema.title` 为 `Ser2McpResponseV1`。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
+
+`isError=true`、`structuredContent.ok=false` 时读取 `structuredContent.error` 的 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks` 和 `snapshot`。协议错误、超时或取消也可能没有工具结果。收到错误时先核对设备，不自动重发。
+
+V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredContent`，不接受 `expected_raw_bytes`，也没有接收分页。使用旧程序时请使用配套发布包的 SKILL，确保源文件稳定，避免在文件准备期间关闭重开。不要仅凭版本号判断能力。
 
 当 `tools/list` 中 `uart_read` 有 `limit_bytes` 时，两个 expect 的匹配前缀也会分页。请同时遵循以下规则。
 
 - 就绪和退出标记用 `matched` 判断，核对 `read_error` 与溢出。长前缀中标记可能不在第一页。`snapshot.remaining_bytes>0` 时先用 `uart_read` 补完前缀，避免下个匹配返回 `snapshot_pending`。用 `snapshot_id` 和 `offset` 重读丢失的日志页，不能用重发文件来恢复日志。补读页的顶层 `overflow_delta` 固定为 0，需要检查 `snapshot.overflow_delta`。丢失就绪调用结果时，不可只凭日志快照推断 `matched`、读错或写入进度并开始推流。
-- `reason="device_error"` 表示设备读线程异常退出。文件发送在分片间等待也会被唤醒，已提交的写入不能撤回。核对 `sent_bytes`、`chunks`、`device_error` 和 `uart_available.send`。先排空需要保留的快照和断线尾部，待 `uart_available` 同时显示 `draining=false` 和 `pending=false` 后，再关闭并检查设备。
+- `reason="device_error"` 表示传输过程中读线程异常退出。若准备时设备已断开，检查 `error.code="device_disconnected"`。文件发送在分片间等待也会被唤醒，已提交的写入不能撤回。核对 `sent_bytes`、`chunks`、`device_error` 和 `uart_available.send`。先排空需要保留的快照和断线尾部，待 `uart_available` 同时显示 `draining=false` 和 `pending=false` 后，再关闭并检查设备。
 - 文件发送不会消费串口上行。`uart_clear` 会使已保留的接收快照失效并丢弃活动缓冲，不能用来复位板端接收器。
 
 ## 5 步最小流程
@@ -74,6 +78,8 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 `uart_send_estimate` 不需要 `port`，其 `baudrate` 只参与耗时估算；`uart_send_file` 使用已打开端口的实际波特率，不接受 `baudrate`。
 
+`port` 和 `path` 不得为空白或含 NUL。参数严格区分大小写，使用原生类型。未知字段或显式 `null` 会得到 `invalid_argument`，未用字段直接省略。`uart_send_estimate.baudrate` 与打开端口一致，范围为 50 到 4000000。长度和时间均用整数，`expected_raw_bytes` 和 `max_duration_ms` 属于无符号 64 位整数。
+
 ## 选择发送参数
 
 | 参数 | 选择规则 |
@@ -96,7 +102,7 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 - 先检查参数并绑定本次端口连接，再打开文件，最后在取得 I/O 锁时核对连接。连接关闭或同名重开会中止旧请求。`uart_send_cancel` 只作用于活动传输，尚在准备或排队的请求请使用宿主的 MCP 请求取消。被中止的准备或排队不会覆盖上一次发送进度。
 - 即使不传 `expected_raw_bytes`，发送也以本次打开文件时的原始长度为上限。首片前复核长度，提前 EOF 或在结尾发现长度变化会报错，不发送新增字节。长度相同的内容改写可能无法发现，始终核对对端长度和解码后哈希。
-- 工具执行错误查看 `error`、`stage`、`written`、`consumed_bytes`。`prepare` 表示尚未开始传输，此时 `uart_available.send` 可能仍是上一次记录。`file_read`、`write`、`flush` 分别表示读取文件、写入和刷新失败，`written` 是累计驱动已接受的输出字节，`chunks` 是已完成分片数。发送不消费上行数据。
+- 先按 `error.code` 判断原因。`file_access` 表示源文件无法读取，`file_changed` 表示长度不符，`file_read_failed` 表示读取失败，`estimate_overflow` 表示估算结果无法表示。`stage="prepare"` 或 `stage="file_open"` 时还未进入发送，`uart_available.send` 可能仍是上一次记录。`file_read`、`write`、`flush` 分别表示读取、写入和刷新阶段。`error.written` 是累计已接受的输出字节，`error.chunks` 为已刷新分片数，尚无进度时为 null。
 - 已启动板端接收器时，哪怕本次写入量为零也要先确认接收器退出。中止、短收或文件变化可能使 `dd` 继续等待。优先预设板端接收超时及 tty 恢复流程，未确认退出前不要在同一端口追加命令或重发。
 
 ## 解释发送结果

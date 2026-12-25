@@ -43,7 +43,7 @@ Release workflow 当前生成以下六个自定义资产：
 
 工作流会在构建前核对 `RUNNER_ARCH`。架构与名称不一致时必须失败，不能发布错误标注的产物。
 
-每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。Release 包不包含 `reasonix-plugin.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
+每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`docs/MCP_CONTRACT.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。Release 包不包含 `reasonix-plugin.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
 
 ## 3. 发布前置检查
 
@@ -122,7 +122,7 @@ Linux/macOS 使用：
 
 输出版本必须为目标版本。
 
-`tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。修改工具或行为时一并更新 SKILL、初始化提示和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。
+`tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。用独立的 JSON Schema Draft 2020-12 校验器验证每个工具的输入、输出和实际响应。修改契约时同步更新 [MCP 接口契约](MCP_CONTRACT.md)、SKILL、初始化提示、辅助客户端和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。
 
 Linux 常规测试包含 `tests/pty.rs`、`tests/pty_stdio.rs` 和 `tests/loopback.rs` 的软件回环，覆盖挂断唤醒、3 MiB 分页交付和断线后拒写。验收记录中分别标注软件回环和真实硬件结果。
 
@@ -186,7 +186,7 @@ Release 验收条件：
 - 发布说明完整来自 `CHANGELOG.md` 的目标版本段
 - 三个平台压缩包和三个 `.sha256` 共六个自定义资产齐全
 - Windows/Linux/macOS 资产名称与第 2 节完全一致
-- 解压后可从中英文 README 打开 DSH 接入指南、安全说明、两份 SKILL 及许可证
+- 解压后可从中英文 README 打开 MCP 接口契约、DSH 接入指南、安全说明、两份 SKILL 及许可证
 
 可使用：
 

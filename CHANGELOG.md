@@ -4,7 +4,17 @@
 
 ## [Unreleased]
 
+### Breaking changes
+
+- 14 个工具使用 `Ser2McpResponseV1`。成功读取 `structuredContent.result`，失败读取 `structuredContent.error`。已知工具的参数校验失败统一使用 `isError=true` 与 `invalid_argument`，协议错误继续通过 JSON-RPC 返回。
+- 输入枚举使用小写，禁止显式 null、未知字段、零字节阈值和空配置。指定快照时不能同时设置等待参数。十六进制按分组校验，禁止跨组拼接半字节。
+- 辅助客户端在执行动作前检查所需工具的输出契约。契约不符、协议或工具失败、分页异常、客户端超时均中止后续动作。
+- Rust 接口改用结构化 `IoError`。文件估算返回 `Result`，溢出时显式报错。串口校验与流控使用枚举，移除旧的字符串别名解析。
+
 ### Added
+
+- 在连接状态中返回 `input_discarded` 和 `discard_error`，披露打开时的驱动输入清除结果。
+- `tools/list` 发布输入约束、适用的默认值、工具行为提示和成功/失败输出 Schema。新增独立 Draft 2020-12 校验与反例测试。
 
 - `uart_read`、`uart_exchange`、`uart_expect`、`uart_expect_send` 支持按原始字节分页。`limit_bytes` 默认 8192，最大 1 MiB。`uart_available` 提供每条连接最近一次非空接收的 `snapshot`，可用 `uart_read(snapshot_id, offset)` 续取或重读。
 - 辅助客户端的接收动作可设 `follow_pages=true`，逐页输出同一快照。新增真实 MCP 双端、Linux PTY 挂断、3 MiB stdio 恢复与软件回环测试。
@@ -18,6 +28,7 @@
 
 ### Fixed
 
+- 打开和重配置时在原会话采集返回状态。短写后断线和取消同时发生时优先保留断线诊断。使用宽整数估算极大文件，避免中间计算回绕。
 - 读线程致命错误唤醒输入等待及文件发送间隔，报告 `device_error`。新增 `draining` 区分仍有尾字节在途与排尾完成。断线后保留快照和未读尾部，阻止新的设备写入及自动回复。
 - 大响应不会因一次返回整批数据而超出默认 rmcp 行限制。自动回复出错后，已截获的前缀可通过快照取回。
 - 收到 MCP 取消通知或连接关闭时中止排队和待触发回复，避免已取消的排队文件请求覆盖进度。已提交的驱动写入不能撤回。
@@ -27,7 +38,7 @@
 
 ### Docs
 
-- 同步中英文 README、MCP 工具说明及两份 SKILL，补充预编译版能力判断、取消边界、文件长度核验、分页重读、断线排尾与内存留存说明。
+- 新增 [MCP 接口契约](docs/MCP_CONTRACT.md)，随平台压缩包交付。同步中英文 README、MCP 工具说明及两份 SKILL，补充预编译版能力判断、取消边界、文件长度核验、分页重读、断线排尾与内存留存说明。
 
 ## [1.0.2] - 2026-12-12
 

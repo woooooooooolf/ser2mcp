@@ -71,7 +71,7 @@ jobs:
             cp target/release/ser2mcp "$PKG/"
           fi
           cp README.md README.en.md SECURITY.md LICENSE-MIT LICENSE-APACHE "$PKG/"
-          cp docs/DSH_INTEGRATION.md "$PKG/docs/"
+          cp docs/DSH_INTEGRATION.md docs/MCP_CONTRACT.md "$PKG/docs/"
           mkdir -p "$PKG/scripts"
           cp scripts/linux-serial-permissions.sh "$PKG/scripts/"
           cp -r skills "$PKG/"

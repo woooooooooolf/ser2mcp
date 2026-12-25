@@ -318,3 +318,49 @@ fn integer_fields_accept_exact_numbers_and_reject_saturation() {
         assert!(serde_json::from_str::<Size>(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn documented_responses_and_failure_vocabulary_match_the_wire() {
+    let docs = include_str!("../../docs/MCP_CONTRACT.md");
+    let (_, output) = schemas("uart_write");
+    let validator = draft202012::new(&output).unwrap();
+    let examples: Vec<Value> = docs
+        .split("```json")
+        .skip(1)
+        .map(|block| serde_json::from_str(block.split("```").next().unwrap().trim()).unwrap())
+        .collect();
+    assert!(examples.iter().any(|example| example["ok"] == true));
+    assert!(examples.iter().any(|example| example["ok"] == false));
+    for example in examples {
+        assert!(
+            validator.is_valid(&example),
+            "文档中的 uart_write 响应不符合发布的契约"
+        );
+    }
+    for name in ["ErrorCode", "ErrorStage"] {
+        let variants = output["$defs"][name]["enum"].as_array().unwrap();
+        for value in variants {
+            let variant = value.as_str().unwrap();
+            assert!(
+                docs.contains(&format!("`{variant}`")),
+                "文档缺少 {name} 取值 {variant}"
+            );
+        }
+    }
+    for guide in [
+        docs,
+        include_str!("../../README.md"),
+        include_str!("../../README.en.md"),
+        include_str!("../../skills/ser2mcp-usage/SKILL.md"),
+        include_str!("../../skills/ser2mcp-file-transfer/SKILL.md"),
+    ] {
+        for word in [
+            contract::VERSION,
+            "outputSchema.title",
+            "structuredContent",
+            "isError",
+        ] {
+            assert!(guide.contains(word), "接入说明缺少 {word}");
+        }
+    }
+}

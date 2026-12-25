@@ -30,7 +30,7 @@
 ## 部署后检查
 
 1. 按当前 DSH 版本支持的方式重新加载 MCP 服务器与 SKILL。
-2. 核对 `tools/list` 与配套 SKILL。V1.0.2 不接受 `expected_raw_bytes`、`limit_bytes`、`snapshot_id` 和 `offset`，只在对应工具声明这些参数时传入。让 Agent 调用 `uart_list_ports`。成功返回 `{"ports":[]}` 也表示 ser2mcp 已正常响应，只是当前没有可枚举串口。
+2. 核对 `tools/list` 和配套 SKILL。若 `outputSchema.title` 为 `Ser2McpResponseV1`，请检查 `structuredContent.ok`，用 `structuredContent.result.ports` 验收 `uart_list_ports`。V1.0.2 预编译包直接读取 `structuredContent.ports`。空数组也代表调用成功。详见 [MCP 接口契约](MCP_CONTRACT.md)。
 3. Linux 无权访问 `/dev/ttyUSB*` 或 `/dev/ttyACM*` 时，参照仓库 `scripts/linux-serial-permissions.sh` 配置串口权限；Windows 枚举不到设备时检查对应 USB 转串口驱动。
 
 ## 卸载

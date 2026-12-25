@@ -7,17 +7,21 @@ description: 通过 ser2mcp 的 uart_* MCP 工具操作 UART/COM 串口设备。
 
 ## 确认服务能力
 
-以当前连接的 `tools/list` 为准，开发构建与预编译包可能显示同一版本号。
+先检查 `tools/list`。若目标工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，按下面的规则处理每次调用。
 
-- `uart_read` 有 `limit_bytes`、`snapshot_id`、`offset` 时，按本页说明分页、恢复和处理断线。未声明时省略这些字段，旧程序一次取走整批数据，无法重读，断线后可能等到超时。先在板端过滤大输出。
-- `uart_send_file` 有 `expected_raw_bytes` 时，支持文件长度保护、等待取消、关闭时中止待触发回复、模式容量校验和结构化失败进度。V1.0.2 预编译程序没有这两组扩展。使用旧程序时，取消或发起关闭后仍可能写入，先核对设备再决定下一步。
+1. 先检查 JSON-RPC 协议错误。读取 `structuredContent`，若宿主只展示文本，则解析其中同一份 JSON。
+2. `ok=true` 对应 `isError=false`。读取 `result` 内的字段，例如 `result.ports`、`result.matched` 或 `result.snapshot`。下文省略 `result.` 前缀。仍需判断 `reason`、设备响应和进度。
+3. `ok=false` 对应 `isError=true`。读取 `error.code`、`error.stage`、`error.message`、`error.field`、`error.written`、`error.consumed_bytes`、`error.chunks` 和 `error.snapshot`。按代码判断原因，不依赖文案。不要把失败或没有回执当作可安全重发。
+4. 参数使用声明的原生类型和小写枚举，未用字段直接省略。未知字段、类型错误和显式 `null` 返回 `code="invalid_argument"`、`stage="validate"`。按 `field` 修正单个字段，组合错误时它可能为 null。
+
+V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `structuredContent`，没有分页或文件长度保护。旧程序请使用对应发布包的 SKILL，省略工具未声明的参数，提前过滤大输出，取消后先核对是否已经写入。不要仅凭开发构建的版本号推断能力。
 
 ## 5 步最小流程
 
 以下 Linux Shell 示例可直接作为起点；把 `COM3`、波特率、命令、行尾和完成 pattern 换成目标设备的实际协议：
 
 1. `uart_list_ports {}`，按端口名和用途选择目标，不只按 USB serial 合并。
-2. `uart_open {port: "COM3", baudrate: 115200}`。
+2. `uart_open {port: "COM3", baudrate: 115200}`。检查 `open`、`read_error` 和 `input_discarded`。
 3. `uart_expect {port: "COM3", data: "printf 'SER2MCP_%s\\n' OK", mode: "text", newline: "lf", pattern: "SER2MCP_OK", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}`。
 4. 确认 `matched=true`、`overflow_delta=0` 且没有读错。若 `snapshot.remaining_bytes>0`，先用 `uart_read` 取完余页。是否继续读取标记之后的实时输出由协议决定。
 5. `uart_close {port: "COM3"}`。
@@ -71,6 +75,16 @@ description: 通过 ser2mcp 的 uart_* MCP 工具操作 UART/COM 串口设备。
 
 `uart_expect` / `uart_expect_send` 按 pattern 与总超时工作，不接受 `idle_ms` 或 `max_bytes`；需要 idle/字节阈值收尾时使用 `uart_read` 或 `uart_exchange`。
 
+## 输入检查
+
+- 打开后看 `result.input_discarded`。true 表示驱动确认清除旧输入，false 表示失败并附上 `discard_error`，null 表示未请求或端口未打开。失败时先确认设备状态，避免旧提示触发回复。`uart_clear` 只影响服务端缓冲和快照。
+- `port` 是非空串口名。`uart_configure` 除 `port` 外至少传一项配置，省略项保持原值。`buffer_size` 和 `discard_on_open` 只属于 `uart_open`。
+- 打开默认 115200、8 数据位、1 停止位、无校验、无流控。`data_bits` 允许 5 到 8，`stop_bits` 允许 1 或 2，`parity` 为 `none/even/odd`，`flow_control` 为 `none/software/hardware`。打开时 `discard_on_open` 默认 true。
+- `read_timeout_ms`、`idle_ms` 和 `timeout_ms` 为 0 到 300000 的整数，默认分别为 500、300、5000。`max_bytes` 为 1 到 16777216，默认 65536。
+- `mode`、`pattern_mode`、`reply_mode` 取 `hex/text`，默认 `hex`。`read_mode` 另支持 `text-escaped`。十六进制每组可带 `0x` 或 `0X`，组内须有偶数位。`0x41,4243` 有效，`0x1 0x2`、裸 `0x` 及仅有分隔符的输入无效。
+- `uart_expect` 省略 `data` 时同时省略 `mode` 和 `newline`。`newline` 取 `none/lf/crlf`，默认 `none`。`data=""` 仅允许配合 `lf` 或 `crlf`。自动回复 `reply` 追加行尾前必须非空。
+- 指定快照时成对提供 `snapshot_id` 与 `offset`，仅可再传 `port`、`limit_bytes`、`read_mode`。不要同时传 `idle_ms`、`max_bytes`、`timeout_ms`。偏移按原始字节计算，范围 0 到 16777215，还须满足当前快照边界。
+
 ## 执行交互
 
 1. 调用 `uart_list_ports`，从返回结果中确定端口名。
@@ -104,7 +118,7 @@ uart_expect_send {port: "COM3", pattern: "Hit any key", pattern_mode: "text", ma
 1. `uart_read`、`uart_exchange` 和两个 expect 的 `limit_bytes` 限制**单页原始字节数**，默认 8192，允许 1 到 1048576。`max_bytes` 仍是 read/exchange 的收尾阈值。完整命中可能位于后续页，不能只看第一页的 `data` 判断是否命中。
 2. 非空捕获返回本页 `offset`、`bytes`、实际编码 `mode`，以及 `snapshot` 的 `id`、`source`、`total_bytes`、`next_offset`、`remaining_bytes`。按原始字节计算位置，不用展示文本长度。`snapshot=null` 表示本次没有可续取的快照，例如没有截获数据或并发清空使快照失效。
 3. 快照还有余页时，`uart_read {port}` 优先续取，不访问设备。若需严格限定同一次接收，传 `snapshot_id` 与 `offset`，先检查返回的 ID 和偏移，再按 `offset + bytes` 继续，直到达到 `snapshot.total_bytes`。翻页不会重发命令或再次触发回复。在线续页的 `reason="page"` 和断线后的 `reason="device_error"` 都可能带快照数据，按 ID 和偏移判断进度。
-4. 需要应对丢包时，先记下操作前的 `uart_available.snapshot.id`，丢失响应后再查最近快照。ID 未变时不能把旧内容归给本次操作。若能确认是本次捕获，从**本地缺失的第一个字节**重读。先前响应即使丢失，服务端 `next_offset` 也可能已推进。重复读取不会回退这个位置，不能跳过从未交付的字节。错误 `stage="snapshot"` 表示 ID 失效或位置非法，不会转去读实时数据。
+4. 需要应对丢包时，先记下操作前的 `uart_available.snapshot.id`，丢失响应后再查最近快照。ID 未变时不能把旧内容归给本次操作。若能确认是本次捕获，从**本地缺失的第一个字节**重读。先前响应即使丢失，服务端 `next_offset` 也可能已推进。重复读取不会回退这个位置，不能跳过从未交付的字节。错误 `code="invalid_snapshot"` 表示 ID 失效或位置非法，不会转去读实时数据。
 5. 每次打开只保留最近一次非空捕获，单页和末页也可重读。新的非空捕获、`uart_clear`、`uart_close` 和服务退出会使旧 ID 失效。空超时及 `consume=false` 不替换快照。不要从快照推断设备执行结果，也不要靠工具名猜测并发调用的归属。
 
 例如收到 `snapshot.id="123-4"`、`total_bytes=12000`、本页 `offset=0`、`bytes=8192`，可用下列第一条取第二页。若首响应丢失，先用第二条重取开头的 4096 字节，继续按实际收到的偏移补齐。示例 ID 须替换为当前快照的值。
@@ -114,14 +128,14 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 8192, read_mode: "hex"}
 uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, read_mode: "hex"}
 ```
 
-- `snapshot.remaining_bytes>0` 时，新 `uart_exchange`、`uart_expect`、`uart_expect_send` 返回 `stage="snapshot_pending"`，不会写入或匹配。先补读。若用户允许丢弃全部未读内容和重读能力，才使用 `uart_clear`。
+- `snapshot.remaining_bytes>0` 时，新 `uart_exchange`、`uart_expect`、`uart_expect_send` 返回 `code="snapshot_pending"`，不会写入或匹配。先补读。若用户允许丢弃全部未读内容和重读能力，才使用 `uart_clear`。
 - `pending` 等价于 `buffered_bytes>0`。未读量等于快照余页加活动环形缓冲，可能大于 `buffer_size`。快照读完时，`pending=true` 表示设备还有另一批数据。`pending=false` 只反映当时状态。
 - 页边界可能拆开 UTF-8 字符。`text` 按页判定，可降级为 `hex`。`text-escaped` 可能将半个字符显示为转义字节。要逐字节还原时用 `hex` 逐页解码，再按偏移拼接。
 - 续页及重读不推进溢出基线，页顶层 `overflow_delta` 为 0。新到数据仍可在活动环中溢出，下一批捕获会报告新增覆盖。如丢失首响应，查看 `snapshot.overflow_delta` 和 `snapshot.overflow_total` 取得捕获时的计数，不能逐页累加。
 
 ## 断线处理
 
-- 读线程发生致命错误会唤醒等待。检查 `reason="device_error"`、`read_error` 或工具错误 `stage="device_error"`。`uart_available.open=true` 仅说明会话仍在，不能据此认为设备在线。
+- 读线程发生致命错误会唤醒等待。检查 `reason="device_error"`、`read_error` 或工具错误 `code="device_disconnected"`。`uart_available.open=true` 仅说明会话仍在，不能据此认为设备在线。
 - 断线时读取或已写出的交换可以返回尾字节。仍在等待的匹配停止，不消费尚未命中的数据，不触发后续自动回复。已断开时禁止新命令写入或重配置。先检查 `written`，不可假定设备未收到命令。
 - 如需保留证据，先用 `uart_read` 读完快照余页和活动缓冲尾部，再关闭。`draining=true` 时读线程还在收尾，空读不能证明收尾结束，使用有合理超时的 `uart_read` 等待。确认 `draining=false` 且 `pending=false` 后停止重试。检查物理连接并重新枚举、打开端口。新会话不能读取旧快照。
 
@@ -144,8 +158,8 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 
 - 需要确认新命令的结果时选 `match_scope="new"`，并避开输入回显。等待已发生的启动或传输结束事件时保留 `buffer`。新数据的界线是获得 I/O 锁后的水位。
 - 服务收到 MCP `notifications/cancelled` 后，会中止该请求尚在排队的 I/O、输入等待和待触发的回复。`uart_close` 启动后还会中止本连接上的这些等待。已经提交的写入不能撤回，取消通知本身没有完成回执，宿主停止等待不等于通知已送达。
-- `uart_write`、`uart_read`、`uart_exchange`、两种 expect 及 `uart_configure` 的工具执行错误带 `error`、`stage`、`written` 和 `consumed_bytes`。`prepare` 表示准备或取得连接失败，`configure` 表示驱动设置可能部分生效。`write`、`flush` 和 `read` 分别表示写入、刷新与读取阶段。`reply`、`reply_write`、`reply_flush` 对应匹配后的回复。
-- `written` 是驱动明确接受的字节数。`stage="read"` 且 `written>0` 时，命令已经写出，先检查 `uart_available` 和设备状态。`consumed_bytes` 记录已取走的字节数，已消费内容不再参与实时匹配，错误中带 `snapshot` 时仍可通过 `uart_read` 取回。没有结果或缺少进度字段时，不要推断写入量为零。协议参数错误、字段反序列化错误可能只有错误文本。
+- `port_not_open`、`port_already_open`、`port_closing`、`session_changed` 先核对真实连接。`configure_failed` 时可能已部分生效。`read_failed`、`write_failed`、`flush_failed` 应同时看失败阶段与进度。`reply`、`reply_write`、`reply_flush` 表示匹配后的回复环节。
+- `written` 是驱动明确接受的字节数。`stage="read"` 且 `written>0` 时，命令已经写出，先检查 `uart_available` 和设备状态。`consumed_bytes` 记录已取走的字节数，已消费内容不再参与实时匹配，错误中带 `snapshot` 时仍可通过 `uart_read` 取回。没有结果或缺少进度字段时，不要推断写入量为零。未知工具或请求格式错误等协议失败可能没有工具进度。
 
 ## 处理终端状态
 
@@ -165,7 +179,7 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - 默认 stdio 传输对单条 JSON-RPC 输入行的上限为 `16 MiB`（按字节计，含 JSON 编码、转义和换行）；超限消息会被丢弃并记录日志，连接保持打开，调用方可能等待超时。不要把大块数据嵌入 `data` / `reply` 等参数；大文件使用 `uart_send_file`。
 - 结构化和文本返回均包含本页内容，`limit_bytes` 按编码前计。若宿主预算很小，主动缩小页，例如 1024 字节。旧程序可能一次返回 3 MiB 原始数据编码后的约 18 MiB 响应，不能靠 `max_bytes` 分页。
 - `buffer_size`：`1..=16 MiB`，只能在 `uart_open` 时设置；需调整时先关闭再重新打开端口
-- 所有带参数的工具都拒绝未知字段；拼写错误或把 `buffer_size` 传给 `uart_configure` 会返回参数错误
+- 所有工具都拒绝未知字段；拼写错误或把 `buffer_size` 传给 `uart_configure` 会返回参数错误
 - read/exchange/expect 的 `timeout_ms` 最大 `300000`，等待从获得 I/O 锁并完成可选发送后开始。宿主调用超时还需考虑排队、写入和返回开销。
 - `read_timeout_ms` 默认 500，作用于底层串口，可能同时影响写入。Windows 读线程初始化时另设 100 ms，Unix 的读句柄在打开时复制超时。请用 `timeout_ms` 调整工具的响应等待时间。
 - 两个 expect 工具均按解码后的原始字节数判断，要求 `1..=min(65536, buffer_size)`，超出当前容量会在发送前拒绝。`ignore_ansi=true` 时还应为实际控制序列预留缓冲。
