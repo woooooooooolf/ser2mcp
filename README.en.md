@@ -8,10 +8,12 @@
 
 ser2mcp is a local UART serial-port MCP server. It exposes port discovery, configuration, I/O, output matching, and file sending as standard MCP tools for AI clients that support stdio MCP servers.
 
+**Version note**　Check `tools/list` on the running server. Builds with `uart_read.limit_bytes` support paging and draining after a disconnect. Builds with `uart_send_file.expected_raw_bytes` support source length checks. Prebuilt V1.0.2 programs lack both extensions. Omit those arguments on older builds, reduce large output on the device, and verify actual writes after cancellation or timeout.
+
 ## Core Capabilities
 
 - 14 `uart_*` tools for multiple ports, runtime reconfiguration, write-and-read exchanges, and pattern-based timing workflows
-- Continuous background reading into a bounded ring buffer with `overflow_delta / overflow_total` loss reporting
+- Continuous background reading, ring overflow counters, one replayable receive snapshot per open port and access to buffered data after a disconnect
 - Hex, UTF-8 text, and receive-only text-escaped modes for binary protocols and terminal logs
 - One-call local-file streaming through `uart_send_file`, with continuous base64, progress, estimation, and cancellation
 - One executable per platform for Windows, Linux, and macOS; no Rust runtime installation required
@@ -52,7 +54,7 @@ The repository root contains `reasonix-plugin.json`; `bin/` contains prebuilt fi
 
 > Install the ser2mcp plugin package from https://github.com/woooooooooolf/ser2mcp. Use install_source with kind="auto" (or "plugin").
 
-Verify the installation with `uart_list_ports`. An empty array still means the server is working; no serial ports are currently enumerable. For offline installation, download the complete source repository and pass the repository directory to `install_source` as a local path.
+Verify the installation with `uart_list_ports`. A successful `{"ports":[]}` response still means the server is working; no serial ports are currently enumerable. For offline installation, download the complete source repository and pass the repository directory to `install_source` as a local path.
 
 ### DeepSeek-Harness Integration
 
@@ -66,7 +68,7 @@ The Agent should follow the configuration and directory conventions of the insta
 
 The root `marketplace.json` exposes this repository as a ZCode plugin marketplace, with the plugin manifest at `.zcode-plugin/plugin.json`. In ZCode, open **Settings → Plugins**, choose **Create → Add Marketplace**, enter the full repository URL `https://github.com/woooooooooolf/ser2mcp`, then install and enable `ser2mcp`.
 
-Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify with `uart_list_ports`; an empty array still means the server is working, with no serial ports currently enumerable. For offline installation, add the repository directory as a local marketplace source.
+Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify with `uart_list_ports`; a successful `{"ports":[]}` response still means the server is working, with no serial ports currently enumerable. For offline installation, add the repository directory as a local marketplace source.
 
 ## Tools
 
@@ -75,11 +77,11 @@ Installation loads all `uart_*` MCP tools and both repository SKILLs. Verify wit
 | `uart_list_ports` | List port names, types, and USB descriptions |
 | `uart_open` / `uart_configure` / `uart_close` | Open, reconfigure, and close a port |
 | `uart_write` | Send data without waiting for a reply |
-| `uart_read` | Read all buffered bytes when idle, at a byte threshold, or on timeout |
+| `uart_read` | Wait for input, continue to the next page or replay by snapshot ID and byte offset |
 | `uart_exchange` | Write a short command and perform idle-based reading in one I/O critical section |
 | `uart_expect` | Optionally send data, then wait for an output pattern |
 | `uart_expect_send` | Send a reply immediately after a pattern matches |
-| `uart_available` / `uart_clear` | Query status, overflow, errors, and send progress; clear unread data |
+| `uart_available` / `uart_clear` | Inspect port, snapshot, overflow and send state, or discard buffered data and the snapshot |
 | `uart_send_estimate` | Estimate file-send bytes and duration without opening a port |
 | `uart_send_file` / `uart_send_cancel` | Stream a local file in one blocking call; request cancellation of an active transfer |
 
@@ -96,18 +98,18 @@ Reasonix and ZCode install both SKILLs with the plugin. Claude Code, Codex, and 
 
 Important semantic boundaries:
 
-- `max_bytes` is a trigger for `uart_read` and `uart_exchange`. Both drain all unread bytes at that instant, so `bytes` can exceed the threshold. Check `pending` and the device protocol before reading again.
+- `max_bytes` triggers capture for `uart_read` and `uart_exchange`. `limit_bytes` caps the raw bytes returned per page. Continue with `uart_read`.
 - `read_timeout_ms` configures low-level serial timeouts. Its effects depend on the platform and driver. Use `timeout_ms` on read or expect tools to control how long to wait for a reply.
 - `reason="idle"` only means that the byte stream became quiet; it does not mean that a command completed. Use `uart_expect` when a prompt or end marker is available.
 - `uart_exchange` returns pre-existing buffered data, but idle or byte-threshold completion is not allowed until at least one new ingress batch is observed after the current write.
 - `new_data_observed` from `uart_read` / `uart_exchange` reports whether new ingress was observed after the call began; `pending` reports unread buffered data in the return-time snapshot. `pending=false` does not prove that the device will not produce later output or that the command completed.
-- Only `reason="timeout"` may accompany `bytes=0` from `uart_read` / `uart_exchange`; a concurrent buffer clear no longer produces an empty idle/max_bytes result.
+- Both `timeout` and `device_error` can return either zero bytes or partial output from `uart_read` and `uart_exchange`.
 - `matched=true` only proves that the pattern matched within the selected scope under raw-byte or ANSI-ignoring semantics; it does not prove transaction success. Use prompts/output markers for terminals, status codes or transaction IDs for AT/no-echo MCUs, and frame fields plus validation for binary protocols.
 - `uart_expect.match_scope="buffer"` (the default) includes historical unread data. With `"new"`, the server records a byte position after acquiring the I/O lock and before the optional write. Only later bytes can start a match. On terminals with input echo, disable echo or use an output marker whose complete pattern does not occur contiguously in the command text.
 - Patterns match raw bytes by default. On colorized terminals, explicitly set `ignore_ansi=true` to skip common CSI, OSC, and related ANSI control sequences while matching. This option does not modify the raw buffer or returned data; do not enable it for binary protocols.
 - Both expect tools check the buffer immediately, even when `timeout_ms=0`. The server uses observation time for subsequent checks. A match first observed after the deadline will not trigger a reply. If writing a reply fails after a match, check the reported consumption, write progress, and device state before retrying.
 - `uart_expect_send.newline` applies to `reply`. For a terminal reply, use `reply_mode="text"` with `newline="crlf"` instead of embedding the line ending in the reply text.
-- By default, `uart_expect` consumes only through the end of the pattern. Follow it with `uart_read` when `pending=true` (equivalent to `buffered_bytes > 0`). `pending=false` is still only an instantaneous snapshot; continue waiting according to the device protocol when later output is required.
+- By default `uart_expect` captures through the end of a match. The marker can appear on a later page. Bytes after it stay in the live buffer.
 - Tools with arguments reject unknown fields instead of silently ignoring them. `buffer_size` can only be set by `uart_open`; close and reopen the port to change it.
 - Multiple COM entries with the same USB serial may be separate UART instances exposed by one chip. Do not merge them by serial alone; confirm each port name and function.
 - Once `uart_close` starts, newly queued ordinary I/O and configuration calls are rejected. Operations queued for a prior session cannot carry over to a reopened port. `uart_write` never implicitly reopens a port after close; call `uart_open` explicitly before continuing.
@@ -118,6 +120,38 @@ Important semantic boundaries:
 - For file transfers, `sent_bytes` counts bytes accepted by the driver. `chunks` counts fully written chunks with a successful flush. On error, check progress with `uart_available` and reconcile with the peer before retrying.
 - `uart_send_file` returning `reason="completed"` only means that the server finished writing. Confirm end-to-end integrity with peer byte counts and a hash of the decoded content.
 - For large output or file reconciliation, have the peer return only `wc -c` plus `sha256sum` (or `md5sum` when unavailable); do not pull the complete content into the agent context.
+
+## Paging, recovery and disconnections
+
+`uart_read`, `uart_exchange`, `uart_expect` and `uart_expect_send` accept `limit_bytes`, from 1 to 1048576 with a default of 8192. A read captures the full batch once a completion condition fires. An expect captures through the marker unless `consume=false`. Sizes and offsets count raw bytes.
+
+For example, an exchange that receives 12000 bytes returns `offset=0`, `bytes=8192` and a `snapshot` object on its first page. If its ID is `123-4`, use these `uart_read` arguments to retrieve the last 3808 bytes in the same process and port session.
+
+```json
+{"port":"COM3","snapshot_id":"123-4","offset":8192,"read_mode":"hex"}
+```
+
+- A plain `uart_read` with just `port` serves pending pages first, with `reason="page"` while connected or `reason="device_error"` after a disconnect. Use offsets and byte counts in either case. Retrieving pages does not touch the device or resend commands. A new exchange or expect with pages still outstanding returns `stage="snapshot_pending"` before writing.
+- Only the latest nonempty capture is retained per port, including single-page results and final pages. For recovery, record `uart_available.snapshot.id` before issuing a command. After losing a response, check that the ID changed and verify `source` and `total_bytes`. An unmatched wait, an empty timeout or `consume=false` retains the old ID. A snapshot alone cannot confirm matching or write progress. Start at the first byte missing locally. Advance by `offset + bytes` until `total_bytes`. The server's `next_offset` tracks the longest contiguous prefix it has returned. You cannot skip undelivered bytes. Stale IDs or invalid offsets return `stage="snapshot"` without falling back to live data.
+- `buffered_bytes` combines `snapshot.remaining_bytes` with the live backlog and can exceed `buffer_size`. A fresh capture accounts for its overflow once. Top-level `overflow_delta` is zero on continuation and replay. Snapshot counters preserve the original `overflow_delta` and `overflow_total`, so do not add them across pages.
+- `read_mode="text"` may fall back to `mode="hex"` on an individual page, including at split UTF-8 boundaries. `text-escaped` escapes each page independently. For byte-exact recovery, decode each hex page before joining the bytes. Matching uses the full pattern. The `pattern` echo previews up to 256 UTF-8 bytes, with `pattern_truncated` and the decoded `pattern_bytes` count.
+- A new nonempty capture, clear, close or process exit invalidates the old ID. `uart_clear` discards the live buffer and snapshot. `cleared` counts unread bytes only. If an automatic reply fails, check the error's `snapshot` to recover the prefix without triggering another reply.
+
+**Drain before closing after a disconnect.** Fatal reader errors wake input and file-gap waits. Inspect `reason="device_error"`, `read_error` and write progress. `open=true` means the session still exists. Known disconnections block new writes and configuration and stop pending automatic replies. Reads and exchanges that already wrote can return final bytes. Use `uart_read` to recover outstanding pages and any needed tail. While `draining=true`, final bytes may still arrive even after an empty read. Once that failed session reports both `draining=false` and `pending=false`, stop polling. Check the connection, close the old session and explicitly reopen.
+
+## Cancellation, sessions, and write progress
+
+- The development build binds a file transfer to its port session before opening the file, then checks that session again after acquiring the I/O lock. Reopening a port under the same name cannot redirect a pending transfer. `uart_send_cancel` targets active transfers only.
+- Once received, MCP `notifications/cancelled` interrupts that request's queue and input waits, including an automatic reply still waiting for its trigger. `uart_close` also wakes waiters on the target port. Writes already submitted to the driver cannot be undone. Active transfers stop at checkpoints. A client timeout does not guarantee cancellation was delivered. Cancelled calls may have no response. Check device state before retrying.
+- Both expect tools reject a pattern outside `1..=min(65536, buffer_size)` decoded bytes before writing anything. With ANSI filtering, the actual stream may need additional room for control sequences.
+- Execution errors for I/O, matching, configuration and file sending include `stage`, `written` and `consumed_bytes`. For example, `stage="read", written=2` on `uart_exchange` means the driver accepted two bytes before a read failure. Peer delivery remains unknown. Never infer zero progress from a missing result or a validation message.
+- For a stable source file, pass `uart_send_estimate.file_size` as `uart_send_file.expected_raw_bytes`, even for base64. A mismatch at open prevents any transmission. The initial raw length bounds the stream. Early EOF or a detected length change is an error. A `prepare` failure leaves the previous progress record intact. Mid-transfer errors report total accepted output in `written` and flushed chunks in `chunks`. Verify a peer hash to catch same-length edits. Plan a receiver timeout and terminal recovery for length-based receivers.
+
+Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](examples/loopback.rs).
+
+For receive actions in `scripts/mcp_cli.py`, enable `"follow_pages": true` only on builds with paging, for example `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`. By default only one page is printed. When enabled, the script reads to the end of this snapshot in the same process, prints one JSON line per page and labels continuations `uart_read`. It does not fetch the next live batch. Each request has its own timeout. A tool error or invalid page stops the sequence.
+
+When a client-side wait expires, `scripts/mcp_cli.py` attempts MCP cancellation, stops the action sequence and exits with code 1. Normal tool results with `reason="timeout"` or `matched=false` do not stop the sequence. Check the match before sending any data that depends on a readiness marker.
 
 ## Validation and Development
 
@@ -132,7 +166,9 @@ cargo doc --locked --no-deps
 
 The Python tests use only the standard library. On Windows, substitute `python` for `python3` if needed.
 
-Real-hardware TX-RX loopback test:
+On Linux, `cargo test` also covers PTY hangups, a 3 MiB exchange over stdio and a software loopback. These tests do not access physical devices.
+
+Use a physical TX-RX loopback for hardware validation.
 
 ```bash
 cargo run --locked --release --example loopback -- --list

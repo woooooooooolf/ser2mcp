@@ -4,6 +4,31 @@
 
 ## [Unreleased]
 
+### Added
+
+- `uart_read`、`uart_exchange`、`uart_expect`、`uart_expect_send` 支持按原始字节分页。`limit_bytes` 默认 8192，最大 1 MiB。`uart_available` 提供每条连接最近一次非空接收的 `snapshot`，可用 `uart_read(snapshot_id, offset)` 续取或重读。
+- 辅助客户端的接收动作可设 `follow_pages=true`，逐页输出同一快照。新增真实 MCP 双端、Linux PTY 挂断、3 MiB stdio 恢复与软件回环测试。
+
+### Changed
+
+- `max_bytes` 保持收尾阈值语义，数据改为按页交付。未取完时新交换或匹配在发送前返回 `snapshot_pending`。`buffered_bytes` 包含余页和实时未读量。`uart_clear` 使快照失效。文本降级后的 `mode` 统一返回 `hex`。模式回显最多 256 个 UTF-8 字节，匹配仍使用完整模式。
+
+- 按单次请求绑定串口连接、取消令牌和 I/O 等待。Rust 调用改为通过 `SerialManager::request` 获取 `PortRequest`。读写、配置、匹配及文件发送的执行错误增加 `stage`、`written`、`consumed_bytes`，传输中失败时还包含 `chunks`。
+- `uart_send_file` 增加可选 `expected_raw_bytes`，可直接传估算返回的 `file_size`。静态参数校验通过后先绑定端口再访问路径，文件准备失败以工具错误返回。
+
+### Fixed
+
+- 读线程致命错误唤醒输入等待及文件发送间隔，报告 `device_error`。新增 `draining` 区分仍有尾字节在途与排尾完成。断线后保留快照和未读尾部，阻止新的设备写入及自动回复。
+- 大响应不会因一次返回整批数据而超出默认 rmcp 行限制。自动回复出错后，已截获的前缀可通过快照取回。
+- 收到 MCP 取消通知或连接关闭时中止排队和待触发回复，避免已取消的排队文件请求覆盖进度。已提交的驱动写入不能撤回。
+- 防止文件准备期间关闭重开导致旧请求向新连接写入。按打开时的原始长度限制发送，提前 EOF 或检查时发现长度变化会报错。
+- 辅助客户端等待工具调用超时时尝试发送 MCP 取消通知并停止后续动作，避免在执行结果未知时继续写入。
+- 交换写入成功后读取失败仍报告已接受字节数。两个 expect 工具在写入前拒绝超过当前缓冲容量的模式。
+
+### Docs
+
+- 同步中英文 README、MCP 工具说明及两份 SKILL，补充预编译版能力判断、取消边界、文件长度核验、分页重读、断线排尾与内存留存说明。
+
 ## [1.0.2] - 2026-12-12
 
 ### Changed
