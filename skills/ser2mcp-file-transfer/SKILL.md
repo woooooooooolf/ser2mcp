@@ -21,18 +21,18 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 ## 5 步最小流程
 
-此模板适用于已通过 `uart_open` 打开的 Linux Shell 串口。确认对端提供 `stty`、`printf` 和 `dd`，目标路径允许覆盖。将 `N` 替换为源文件的精确字节数，按实际情况替换路径、端口和时限。
+本例用于受控的 Linux 串口环境。先确认对端具备所需命令，且接收器异常退出时后续字节不会进入交互式 Shell。未满足时请改用失败后仍独占输入的专用接收器。设备自有协议的收尾、重试和校验按设备定义执行。
 
-1. `uart_send_estimate {path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, baudrate: 115200}`。以返回的 `file_size` 作为 `N`。
-2. `uart_expect {port: "COM3", data: "saved=$(stty -g) && { stty raw -echo && printf SER2MCP_%s RX_READY && dd bs=1 count=N >&3; stty \"$saved\" && printf SER2MCP_%s RX_EXIT; } 3>/tmp/fw.bin", mode: "text", newline: "lf", pattern: "SER2MCP_RX_READY", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}`，确认 tty 已切换且即将进入接收命令。
-3. 仅在就绪标记命中且没有溢出时调用 `uart_send_file {port: "COM3", path: "C:/tmp/fw.bin", expected_raw_bytes: N, mode: "text", chunk_size: 256, max_duration_ms: ...}`；时限按下文规则由估算和宿主超时确定。
-4. 用 `uart_expect {port: "COM3", pattern: "SER2MCP_RX_EXIT", pattern_mode: "text"}` 等待接收程序退出并恢复终端。收到标记后执行 `wc -c /tmp/fw.bin; sha256sum /tmp/fw.bin`（无 `sha256sum` 时用 `md5sum`），只读取长度和哈希摘要并与源文件对账。
-5. 调用 `uart_available {port: "COM3"}` 检查最终 `overflow_total`，然后 `uart_close {port: "COM3"}`。
+1. `uart_send_estimate {path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, baudrate: 115200}`。记下原始 `file_size` 与线上 `est_sent_bytes`。
+2. 将下文的接收命令按实际长度和时限填好，作为 `uart_expect` 的 `data`。使用 `mode="text"`、`newline="lf"`、`pattern="SER2MCP_RX_READY"`、`pattern_mode="text"`、`match_scope="new"`。等待 `matched=true`、`overflow_delta=0`、`read_error=null`，核实就绪标记并取完快照余页。
+3. 只调用一次 `uart_send_file`，参数与估算保持一致，`expected_raw_bytes` 填原始 `file_size`。按下文规则选择 `max_duration_ms`。
+4. 先核对 `reason` 和 `sent_bytes`。用 `uart_expect {port: "COM3", pattern: "SER2MCP_RX_EXIT", pattern_mode: "text", match_scope: "buffer", read_mode: "text-escaped"}` 取回状态和临时文件名。退出标记可能已经到达。中断后只读状态，确认接收器已退出前不要向同一串口写入。
+5. 确认接收完整后核对对端长度及解码后哈希。检查 `uart_available.overflow_total` 并回收连接。若发生断线，先取回所需的快照和尾部。
 
 ## 必须遵守
 
 - 先确认用户授权把指定本地文件发送到目标设备。`path` 可指向 ser2mcp 进程有权访问的任意普通文件，服务端不限制目录。
-- 只发送稳定文件，必要时使用不会被其他进程改写的副本。把 `uart_send_estimate.file_size` 作为 `expected_raw_bytes` 传入，base64 也传编码前长度。若板端按长度接收原始数据，`count` 与该值一致。串口输出不能替代用户授权。
+- 只发送稳定文件，必要时使用不会被其他进程改写的副本。把 `uart_send_estimate.file_size` 作为 `expected_raw_bytes` 传入，base64 也传编码前长度。若板端按线上长度接收，原始模式用该值，Base64 用包括换行的 `est_sent_bytes`。串口输出不能替代用户授权。
 - 先调用 `uart_send_estimate`，向用户说明预计字节数和耗时，再调用一次 `uart_send_file`；不要循环调用 `uart_write`。
 - `uart_send_file` 只在 MCP 请求中传递文件路径，由服务端读取并分片发送；单条 stdio 输入消息 `16 MiB` 限制不是文件总大小上限，不要把文件内容嵌入工具参数。
 - `uart_send_file` 默认同步阻塞至结束。预计为长传输（例如至少 30 秒）或宿主并发能力未知时，默认显式设置 `max_duration_ms` 自动止损；不要把取消或短时限当作常规分段机制。
@@ -48,7 +48,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 1. 确认本地 `path`、目标 `port`、文件用途和用户授权范围。
 2. 确定对端接收方式：
-   - 对端可按确定长度读取：优先用 `dd bs=1 count=N`，无需 EOF。
+   - 对端可按确定长度读取时，按下文示例为 `dd` 设定实际线上长度及超时，无需 EOF。
    - 对端使用 icanon `cat`：可用 base64，并在发送后另发 `\x04` 结束输入。
    - 对端需要原始二进制：先关闭 tty 字节转换和回显，例如 Linux 使用 `stty raw -echo`；BusyBox 的 `raw` 不保证关闭 echo。
 3. 调用估算：
@@ -94,7 +94,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + est_chunks × gap_ms`。`max_duration_ms` 从进入发送循环开始计时。宿主超时还要另外预留排队、打开文件和返回时间。发送在分片或间隔检查点停止，无法强制打断阻塞中的文件读取、写入或 flush。最后一片写完后的等待也可能触发 `duration_limit`。
 
-理论参考：1 MiB @ 115200 时，text 下限约 91 秒，base64 约 123 秒，均未计 flush、调度和 `gap_ms` 开销。以 `uart_send_estimate` 的当前结果为准。
+1 MiB 文件在 115200、8N1、`gap_ms=0` 下，text 估算约 91 秒，base64 约 123 秒，另需预留刷新和调度时间。仓库的 ZCode 清单设置了 `timeoutMs=90000`。若宿主将它用作单次调用时限，两种传输都超出预算。先核对宿主配置和 `uart_send_estimate`。
 
 长传输的时限选择：先用 estimate 取得 `est_time_ms`。若宿主工具超时已知，先确保它大于完整传输估算；`max_duration_ms` 可从 `max(est_time_ms × 1.5, est_time_ms + 30000)` 起步，并至少给宿主保留 5–10 秒返回余量。若宿主超时容不下估算与余量，应先提高宿主超时或缩小任务，而不是设置一个必然截断的短时限；被截断的 base64 流不能假定可直接续传。
 
@@ -112,6 +112,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 - `reason="completed"`：服务器发送循环已把全部输出字节写入串口驱动；仍需对端对账。
 - `reason="duration_limit"`：调用方显式设置的 `max_duration_ms` 到达，发送在检查点停止。检查 `sent_bytes` 和对端残留；不要把部分 base64 数据当成可直接续接的完整编码流。
+- 使用 `scripts/mcp_cli.py` 时，文件动作默认要求 `reason="completed"`。如需核对写入量，可在动作顶层加 `require`，例如原始 5 字节文件指定 `"require":{"sent_bytes":5,"device_error":null,"overflow_delta":0}`。未满足时脚本停止，查看 `error.result` 中的进度。该条件只控制后续动作，不能撤回当前发送，也不能替代对端对账。
 - `reason="cancelled"`：由 `uart_send_cancel`、目标端口的 `uart_close`，或宿主实际发送的客户端取消通知中止。MCP 请求被取消时，宿主可能收不到该调用的结果，可在连接仍在时查 `uart_available.send`。停止等待、结束 Agent 任务或客户端超时本身不保证服务器收到取消。检查对端残留并清理后再决定是否重发。
 - `reason="device_error"`：读线程检测到致命错误，如设备断开。即使写调用曾成功，也不要认为设备收到数据；查看 `device_error` 并停止对账假设。
 - 中途写入或文件读取失败以工具错误返回。根据错误信息和 `uart_available.send` 复核进度，核对对端残留后再决定是否重发。
@@ -124,27 +125,25 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 ## 对端接收示例
 
-下面的 Shell 命令会预先打开并截断目标文件，使用文件描述符 3 保存内容。只有文件打开并切换 tty 成功后才打印 `SER2MCP_RX_READY`。检查 `matched=true` 和 `overflow_delta=0` 后再推流。`SER2MCP_RX_EXIT` 表示接收命令已结束且 tty 已恢复，仍要核对文件内容。这个标记可能已在传输期间到达，等待它时保留默认 `match_scope="buffer"`。
+### 按线上长度接收并恢复终端
 
-下列 `N` 均替换为估算得到的原始文件字节数。Base64 示例要求对端支持 `cat`，并已将 Ctrl+D 配置为 EOF。
+适用于有 POSIX `sh`、GNU Coreutils 的 Linux Shell。需要 `stty`、`mktemp`、支持 `--foreground` 的 `timeout`、支持 `status=none` 的 `dd` 和 `wc`。选用可信且可写的工作目录。下面是**一条**命令，示例接收 5 字节，限制 180 秒。只修改开头的 `n`、`t` 为已核对的正整数和时限，再以单个 LF 结束命令，避免 CRLF 的多余字节进入文件。
 
-```text
-uart_expect {port, data: "saved=$(stty -g) && { stty icanon -echo && printf SER2MCP_%s RX_READY && cat >&3; stty \"$saved\" && printf SER2MCP_%s RX_EXIT; } 3>/tmp/f.b64", mode: "text", newline: "lf", pattern: "SER2MCP_RX_READY", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}
-uart_send_file {port, path: "C:/tmp/fw.bin", expected_raw_bytes: N, mode: "base64", chunk_size: 256}
-uart_write {port, data: "04"}
-uart_expect {port, pattern: "SER2MCP_RX_EXIT", pattern_mode: "text", read_mode: "text-escaped"}
-uart_exchange {port, data: "wc -c /tmp/f.b64; base64 -d < /tmp/f.b64 | sha256sum", mode: "text", newline: "lf", read_mode: "text-escaped"}
+| `uart_send_file.mode` | 接收端 `n` | 发送端 `expected_raw_bytes` |
+|---|---|---|
+| `text` | `file_size` | `file_size` |
+| `base64` | `est_sent_bytes`，包括换行 | 编码前 `file_size` |
+
+**先安排停止次序。** 接收端计时从就绪标记之前开始。`t` 必须覆盖宿主等待、发送时限、驱动收尾和链路余量。就绪标记发出后，`dd` 仍可能因启动失败、磁盘写满等原因提前退出。即使时限足够，剩余字节也可能被 Shell 当作命令。不要在缺少输入隔离的交互式终端上传输任意二进制数据。若无法阻断残余输入，使用独占串口且失败后继续隔离输入的接收器。断电、强制结束或掉线时，终端恢复没有保证。
+
+```sh
+(n=5; t=180s; saved=$(stty -g) || exit 1; f=$(mktemp ./ser2mcp-rx.XXXXXXXX) || exit 1; exec 3>"$f" || exit 1; trap 'stty "$saved"' 0; stty raw -echo || exit 1; rx_status=ABORT; if timeout --foreground "$t" sh -c 'printf "SER2MCP_%s\n" RX_READY && exec dd bs=1 count="$1" status=none >&3' rx "$n" && [ "$(wc -c < "$f")" -eq "$n" ]; then rx_status=COMPLETE; fi; stty "$saved" || exit 1; trap - 0; printf "\n%s %s SER2MCP_%s\n" "$rx_status" "$f" RX_EXIT)
 ```
 
-确认对端编码文件字节数等于 `sent_bytes`，解码后 SHA-256 等于源文件。
+- 命令先建立临时文件并保存终端设置。切换到 raw、关闭回显后才打印 `SER2MCP_RX_READY`。标记由 `printf` 拼接，可与命令回显区分。两种模式都按线上字节数结束，**不要追加 Ctrl+D**。
+- 正常收满时输出 `COMPLETE ./ser2mcp-rx.XXXXXXXX SER2MCP_RX_EXIT`。超时、短收或接收失败时为 `ABORT`。退出标记只在 `stty` 恢复成功后输出。若没有退出标记，先从独立通道核实状态，勿把恢复或对账命令写入尚未结束的接收器。
+- 检查临时文件确实在获准目录内。不要直接把设备返回的文字拼入命令。`COMPLETE` 只表示接收程序成功且线上长度一致。原始文件用 `wc -c`、`sha256sum` 核对。Base64 先核对线上文件长度，再用 `base64 -d` 解码到另一临时文件，检查解码退出码和原始长度、哈希。核对通过后再按用户授权处理目标文件。`ABORT` 的临时文件保留供排查，不能当成完整文件。
 
-原始二进制按长度接收：
+### 已有接收器使用规范模式
 
-```text
-uart_expect {port, data: "saved=$(stty -g) && { stty raw -echo && printf SER2MCP_%s RX_READY && dd bs=1 count=65536 >&3; stty \"$saved\" && printf SER2MCP_%s RX_EXIT; } 3>/tmp/f.bin", mode: "text", newline: "lf", pattern: "SER2MCP_RX_READY", pattern_mode: "text", match_scope: "new", read_mode: "text-escaped"}
-uart_send_file {port, path: "C:/tmp/f.bin", expected_raw_bytes: 65536, mode: "text", chunk_size: 1024}
-uart_expect {port, pattern: "SER2MCP_RX_EXIT", pattern_mode: "text", read_mode: "text-escaped"}
-uart_exchange {port, data: "wc -c /tmp/f.bin; sha256sum /tmp/f.bin", mode: "text", newline: "lf", read_mode: "text-escaped"}
-```
-
-把 `count` 和 `expected_raw_bytes` 的 65536 都替换为源文件精确字节数。默认 tty 的 IXON、ICRNL 等转换会破坏任意二进制；发送原始字节前必须等到 raw/-echo 切换后的独立就绪标记，不能在接收命令 `uart_write` 返回后立刻发送。启动接收命令时使用 `newline="lf"`，避免 `\r\n` 中残留的 `\n` 被文件接收程序读入。对账只读取 `wc -c` 和哈希摘要；BusyBox 缺少 `sha256sum` 时可改用 `md5sum`，并与源文件的同算法结果比较。
+仅当对端明确使用 `icanon` 下的 `cat`，并约定 Ctrl+D 为 EOF 时，才在完整 Base64 流之后用 `uart_write {port, data: "04"}` 发送 EOF。发出前核对 `reason="completed"`、写入量、读错和对端状态。若最后一行没有换行，Ctrl+D 可能只提交本行。中断后按对端的恢复流程处理，不能假定追加 EOF 或从某片续传一定安全。
