@@ -96,6 +96,7 @@ pub fn decode_reply(reply: CallToolResult) -> Result<Value, Value> {
         "consumed_bytes",
         "chunks",
         "snapshot",
+        "device_error",
     ];
     assert_eq!(fields.len(), expected.len());
     for key in expected {
@@ -115,6 +116,7 @@ pub fn decode_reply(reply: CallToolResult) -> Result<Value, Value> {
     assert!(error["written"].is_u64() && error["consumed_bytes"].is_u64());
     assert!(error["chunks"].is_null() || error["chunks"].is_u64());
     assert!(error["snapshot"].is_null() || error["snapshot"].is_object());
+    assert!(error["device_error"].is_null() || error["device_error"].is_string());
     Err(error)
 }
 

@@ -279,3 +279,38 @@ async fn slow_file_open_keeps_its_turn_without_publishing_a_transfer() {
     expected.extend_from_slice(b"END");
     assert!(*sent.lock().unwrap() == expected);
 }
+
+#[tokio::test]
+async fn file_write_fault_keeps_driver_and_reader_diagnostics_in_both_results() {
+    let server = Ser2Mcp::new();
+    let (sent, _) = attach(&server.manager, Behavior::ShortThenErrorAndDisconnect);
+    let (client, service) = connect(server).await;
+    let response = call(
+        &client,
+        "uart_send_file",
+        json!({"port":"mock","path":"Cargo.toml","chunk_size":32}),
+    )
+    .await;
+    assert_eq!(response.is_error, Some(true));
+    let body = response.structured_content.unwrap();
+    let error = &body["error"];
+    assert_eq!(error["code"], "write_failed");
+    assert_eq!(error["stage"], "write");
+    assert_eq!(error["device_error"], "mock disconnected during write");
+    assert_eq!(error["written"], 2);
+    assert_eq!(error["chunks"], 0);
+    assert_eq!(
+        &sent.lock().unwrap()[..],
+        &include_bytes!("../../Cargo.toml")[..2]
+    );
+    let copy = response.content[0].as_text().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&copy.text).unwrap(), body);
+    let status = call(&client, "uart_available", json!({"port":"mock"}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(status["result"]["read_error"], error["device_error"]);
+    assert_eq!(status["result"]["send"]["last_reason"], "error");
+    client.cancel().await.unwrap();
+    service.await.unwrap();
+}

@@ -52,12 +52,13 @@ impl SerialManager {
 
 impl RequestControl {
     fn device_error(&self) -> IoError {
-        let error = self.status.error().unwrap_or_default();
-        IoError::new(
+        let mut error = IoError::new(
             ErrorCode::DeviceDisconnected,
             ErrorStage::Prepare,
-            format!("串口读线程已断开，请先核对设备和上行尾部数据。{error}"),
-        )
+            "串口读线程已断开，请先核对设备和上行尾部数据。",
+        );
+        error.device_error = self.status.error();
+        error
     }
 
     pub(super) fn ensure_writable(&self) -> Result<(), IoError> {
@@ -161,7 +162,14 @@ impl<T: Send + 'static> Operation<T> {
     ) -> Result<(Self, R), IoError> {
         let abort = self.control.cancel.clone().drop_guard();
         let result = blocking(stage, move || {
-            let result = work(&mut self.state, &self.control)?;
+            let result = work(&mut self.state, &self.control).map_err(|mut error| {
+                // 驱动失败和读线程断线可同时发生。保留直接故障的阶段、进度及回复快照，
+                // 在仍持有本次操作许可时附加同一连接的断线诊断。
+                if matches!(error.code, ErrorCode::WriteFailed | ErrorCode::FlushFailed) {
+                    error.device_error = self.control.status.error();
+                }
+                error
+            })?;
             Ok((self, result))
         })
         .await;

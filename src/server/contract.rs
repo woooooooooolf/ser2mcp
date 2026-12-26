@@ -289,6 +289,9 @@ pub(super) fn render<T: Serialize>(outcome: Result<T, IoError>) -> CallToolResul
         },
         Err(mut error) => {
             shorten(&mut error.message, 1024);
+            if let Some(detail) = &mut error.device_error {
+                shorten(detail, 1024);
+            }
             if let Some(name) = &mut error.field {
                 shorten(name, 128);
             }

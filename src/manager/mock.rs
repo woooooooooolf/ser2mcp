@@ -31,6 +31,7 @@ pub(crate) enum Behavior {
     Normal,
     Error,
     ShortThenError,
+    ShortThenErrorAndDisconnect,
     ShortThenDisconnect,
     QueryError,
     WriteZero,
@@ -98,10 +99,14 @@ impl io::Write for FakePort {
         }
         let n = match self.behavior {
             _ if short => 2.min(data.len()),
+            Behavior::ShortThenErrorAndDisconnect if !sent.is_empty() => {
+                self.status.fail("mock disconnected during write".into());
+                return Err(io::Error::other("simulated write failure"));
+            }
             Behavior::ShortThenError if !sent.is_empty() => {
                 return Err(io::Error::other("simulated timeout"));
             }
-            Behavior::ShortThenError => 2.min(data.len()),
+            Behavior::ShortThenError | Behavior::ShortThenErrorAndDisconnect => 2.min(data.len()),
             Behavior::ShortThenDisconnect => {
                 self.status.fail("mock disconnected".into());
                 2.min(data.len())

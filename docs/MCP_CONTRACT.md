@@ -1,6 +1,6 @@
 # ser2mcp MCP 接口契约
 
-适用条件为 `tools/list` 中目标工具的 `outputSchema.title` 等于 `Ser2McpResponseV1`。这是返回结构的标识，与程序版本号和 MCP 协商版本相互独立。使用 stdio 并推荐协商 2025-06-18 或更新的 MCP 版本。V1.0.2 预编译包没有该标识。使用该包时，请配套使用该版本发布包里的文档和 SKILL。
+本契约对应当前源码。先查看 `tools/list`，确认目标工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，并且错误对象的 `required` 列出下文九个字段，包含类型为字符串或 null 的 `device_error`。较早的开发构建也使用相同标题，仅凭标题或程序版本号无法确认配套。使用 stdio 并推荐协商 2025-06-18 或更新的 MCP 版本。V1.0.2 预编译包没有该标识。使用该包时，请配套使用该版本发布包里的文档和 SKILL。
 
 ## 一次调用如何判定结果
 
@@ -28,6 +28,7 @@
     "written": 0,
     "consumed_bytes": 0,
     "chunks": null,
+    "device_error": null,
     "snapshot": null
   }
 }
@@ -107,7 +108,7 @@
 
 ## 失败结果
 
-`error` 的八个字段始终存在。`field` 是相关的参数名，不能归属单字段时为 null。`written` 和 `consumed_bytes` 分别为本次已被驱动接受的输出字节、已从活动缓冲截取的输入字节。`chunks` 和 `snapshot` 只在有相关信息时非空。判断错误原因用 `code`，定位失败步骤用 `stage`，不匹配 `message` 字符串。
+`error` 的九个字段始终存在。`device_error` 在 `device_disconnected` 或写入、刷新报错时已观察到读线程断线的情况下提供诊断，否则为 null。普通写入、交换、匹配前发送、自动回复与文件发送都保留直接的 `write_failed` 或 `flush_failed`。`field` 是相关的参数名，不能归属单字段时为 null。`written` 和 `consumed_bytes` 分别为本次已被驱动接受的输出字节、已从活动缓冲截取的输入字节。`chunks` 和 `snapshot` 只在有相关信息时非空。判断错误原因用 `code`，定位失败步骤用 `stage`，不匹配 `message` 字符串。
 
 | `error.code` | 处理建议 |
 |---|---|
@@ -117,7 +118,7 @@
 | `device_disconnected` | 停止发送，查 `uart_available`，先保留尾部再重新枚举 |
 | `snapshot_pending`、`invalid_snapshot` | 查 `error.snapshot`，续取未读页或重新核对 ID 和原始偏移 |
 | `list_failed`、`open_failed`、`configure_failed` | 检查驱动、占用与权限。多字段配置可能只生效一部分，先读取实际状态 |
-| `read_failed`、`write_failed`、`flush_failed` | 核对 `written` 与设备状态。自动回复失败时可按 `error.snapshot` 补读，勿盲目重发 |
+| `read_failed`、`write_failed`、`flush_failed` | 核对 `written`、`device_error` 与设备状态。自动回复失败时可按 `error.snapshot` 补读，勿盲目重发 |
 | `file_access`、`file_changed`、`file_read_failed` | 核实路径、原始长度和接收端状态。按已接受字节及完整分片数对账 |
 | `estimate_overflow`、`internal_error` | 估算结果太大或服务内部失败。检查输入规模并保留诊断信息 |
 

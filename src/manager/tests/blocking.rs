@@ -247,3 +247,44 @@ async fn slow_file_read_cannot_block_another_port_or_submit_after_cancellation()
     assert!(sent.lock().unwrap().is_empty());
     assert_eq!(*other.lock().unwrap(), b"OK");
 }
+
+#[tokio::test]
+async fn simultaneous_driver_error_and_read_failure_preserve_every_write_path() {
+    for action in ["write", "exchange", "expect", "reply"] {
+        let m = SerialManager::new();
+        let (sent, rx) = attach(&m, Behavior::ShortThenErrorAndDisconnect);
+        rx.push(b"READYtail");
+        let operation = request(&m);
+        let data = b"DATA";
+        let error = match action {
+            "write" => operation.write(data).await.unwrap_err(),
+            "exchange" => operation.exchange(data, 0, 1, 0).await.unwrap_err(),
+            "expect" => operation
+                .expect(Some(data), b"READY", expect_options(0))
+                .await
+                .unwrap_err(),
+            _ => operation
+                .expect_send(b"READY", data, expect_options(0))
+                .await
+                .unwrap_err(),
+        };
+        assert_eq!(error.code, ErrorCode::WriteFailed);
+        assert_eq!(error.written, 2);
+        assert_eq!(*sent.lock().unwrap(), b"DA");
+        assert_eq!(
+            error.device_error.as_deref(),
+            Some("mock disconnected during write")
+        );
+        if action == "reply" {
+            assert_eq!(error.stage, ErrorStage::ReplyWrite);
+            assert_eq!(error.consumed_bytes, 5);
+            assert_eq!(error.snapshot.unwrap().next_offset, 0);
+            assert_eq!(request(&m).read(0, 1, 0).await.unwrap().page.data, b"READY");
+            assert_eq!(rx.take_all().0, b"tail");
+        } else {
+            assert_eq!(error.stage, ErrorStage::Write);
+            assert_eq!(error.consumed_bytes, 0);
+            assert_eq!(rx.take_all().0, b"READYtail");
+        }
+    }
+}

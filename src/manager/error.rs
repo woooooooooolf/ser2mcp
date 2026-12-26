@@ -113,6 +113,8 @@ pub struct IoError {
     pub chunks: Option<u64>,
     /// 需要续读或核对的快照。
     pub snapshot: Option<Box<SnapshotInfo>>,
+    /// 失败结算时已知的读线程断线诊断，不替代写入或刷新的直接错误。
+    pub device_error: Option<String>,
 }
 
 impl IoError {
@@ -127,6 +129,7 @@ impl IoError {
             consumed_bytes: 0,
             chunks: None,
             snapshot: None,
+            device_error: None,
         }
     }
 

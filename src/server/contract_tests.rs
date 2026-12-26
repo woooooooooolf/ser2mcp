@@ -65,6 +65,7 @@ fn every_tool_has_disjoint_closed_success_and_error_branches() {
             "consumed_bytes",
             "chunks",
             "snapshot",
+            "device_error",
         ] {
             let mut missing = error.clone();
             missing["error"].as_object_mut().unwrap().remove(field);

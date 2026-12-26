@@ -665,7 +665,7 @@ fn serialized_error_is_closed_and_nullable_fields_are_required() {
         value,
         json!({
             "code":"port_not_open", "stage":"prepare", "message":"missing", "field":null,
-            "written":0, "consumed_bytes":0, "chunks":null, "snapshot":null
+            "written":0, "consumed_bytes":0, "chunks":null, "snapshot":null, "device_error":null
         })
     );
     let schema = schemars::generate::SchemaSettings::default()
