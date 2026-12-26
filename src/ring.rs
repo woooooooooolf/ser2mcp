@@ -111,10 +111,10 @@ impl RingBuf {
         (inner.len, inner.overflow_total, inner.write_revision)
     }
 
-    /// 下一个写入字节的单调位置。
+    /// 下一个写入字节的位置，按原始字节数模 2^64 推进，不受消费和清空影响。
     ///
-    /// 位置按收到的原始字节数推进，不受消费、清空或覆盖影响。调用方可在一次操作
-    /// 开始时记录水位，随后只允许水位之后开始的 pattern 触发匹配。
+    /// 水位只用于同一缓冲，距当前写入位置须小于 2^63 字节（过去或未来）。
+    /// 请直接传给匹配接口，不要用普通整数大小比较跨回绕的两个水位。
     pub fn write_position(&self) -> u64 {
         let inner = self.inner.lock().unwrap();
         inner.write_position
@@ -140,8 +140,8 @@ impl RingBuf {
         self.find_and_take_from(pattern, consume, None)
     }
 
-    /// 在未读区中查找 pattern，可选限制 pattern 的起始字节不得早于单调写入位置
-    /// `min_position`。限制只影响匹配候选；`consume=true` 时仍按 FIFO 语义取走
+    /// 在未读区中查找 pattern，起点不得早于 `min_position`，水位有效期见 [`Self::write_position`]。
+    /// 限制只影响匹配候选；`consume=true` 时仍按 FIFO 语义取走
     /// 未读区起点至 pattern 结尾，因此返回内容可能包含水位之前的历史前缀。
     pub fn find_and_take_from(
         &self,
@@ -195,7 +195,7 @@ impl RingBuf {
             if expired() {
                 return (None, Vec::new(), inner.overflow_total);
             }
-            let may_pause = pauses != 0 && inner.write_position != u64::MAX;
+            let may_pause = pauses != 0;
             match prepared.search(&self.identity, &inner, may_pause, expired) {
                 Scan::More => {
                     drop(inner);
@@ -263,13 +263,13 @@ struct RingBuffer {
     /// 当前有效字节数。
     len: usize,
     capacity: usize,
-    /// 累计被覆盖丢弃的字节数。
+    /// 累计被覆盖丢弃的字节数，达到 u64::MAX 后保持饱和。
     overflow_total: u64,
     /// 最近一次写入时间（用于空闲判定）。
     last_write: Instant,
     /// 每次非空写入推进一次的单调版本（自然回绕时 wrapping 比较仍可判断变化）。
     write_revision: u64,
-    /// 下一个写入字节的单调位置；消费、清空和覆盖均不回退。
+    /// 下一个写入字节的位置。匹配器依据当前窗口换算相对偏移。
     write_position: u64,
 }
 
@@ -300,14 +300,12 @@ impl RingBuffer {
         let n = data.len();
         // 原未读数 + 本次写入数 = 保留数 + 被覆盖数。大块写入时旧未读区会全部被覆盖。
         let dropped = (self.len + n).saturating_sub(self.capacity);
-        self.overflow_total += dropped as u64;
+        self.overflow_total = self.overflow_total.saturating_add(dropped as u64);
         self.len = self.len.saturating_sub(dropped);
         self.write_at_head(&data[n.saturating_sub(self.capacity)..]);
         self.last_write = Instant::now();
         self.write_revision = self.write_revision.wrapping_add(1);
-        // u64 足以覆盖任何现实串口寿命；饱和可避免理论上的整数回绕把新数据
-        // 错认成历史数据。
-        self.write_position = self.write_position.saturating_add(n as u64);
+        self.write_position = self.write_position.wrapping_add(n as u64);
     }
 
     /// 在 head 处写入 data（要求 len + data.len() <= capacity）。

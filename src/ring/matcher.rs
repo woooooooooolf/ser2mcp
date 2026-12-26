@@ -1,5 +1,5 @@
 //! 每个 expect 独立维护搜索进度。环形下标只在持锁的本次扫描中有效，
-//! 跨扫描保存的都是单调字节位置。仅未命中的完整检查可作为下一次的起点。
+//! 跨扫描保存模 2^64 的字节位置，顺序比较一律使用本次窗口内的偏移。仅未命中的完整检查可作为下一次的起点。
 use super::{MAX_PATTERN_SIZE, RingBuffer};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -65,7 +65,34 @@ struct Window<'a> {
     end: usize,
 }
 
-impl Window<'_> {
+impl<'a> Window<'a> {
+    fn new(inner: &'a RingBuffer, min: Option<u64>, end: Option<u64>) -> Self {
+        // 水位与当前写入位置的距离小于半个计数空间时，有符号差唯一确定先后。
+        // 未来水位落在窗口末尾，已被取走或覆盖的水位落在起点。先裁剪再转 usize。
+        let clip = |position| {
+            let age = inner.write_position.wrapping_sub(position) as i64;
+            inner.len - age.clamp(0, inner.len as i64) as usize
+        };
+        Self {
+            data: &inner.data,
+            tail: inner.tail(),
+            origin: inner.write_position.wrapping_sub(inner.len as u64),
+            start: min.map_or(0, clip),
+            end: end.map_or(inner.len, clip),
+        }
+    }
+
+    fn position(self, offset: usize) -> u64 {
+        self.origin.wrapping_add(offset as u64)
+    }
+
+    // 与裁剪水位不同，缓存里的旧位置一旦不再属于本窗口就必须丢弃。
+    // 可保留的距离最多为环容量，允许 end 作为下一个待扫描位置。
+    fn offset(self, position: u64) -> Option<usize> {
+        let offset = position.wrapping_sub(self.origin);
+        (offset <= self.end as u64).then_some(offset as usize)
+    }
+
     fn slot(self, pos: usize) -> usize {
         let index = self.tail + pos;
         if index < self.data.len() {
@@ -127,11 +154,11 @@ impl AnsiHistory {
     fn common_suffix(
         &mut self,
         view: Window<'_>,
-        next: u64,
+        next: usize,
         kmp: &Kmp<'_>,
-    ) -> (Option<u64>, usize) {
+    ) -> (Option<usize>, usize) {
         const REPLAY_LIMIT: usize = 4096;
-        let limit = ((next - view.origin) as usize).min(REPLAY_LIMIT);
+        let limit = next.min(REPLAY_LIMIT);
         let mut state = AnsiState::Ground;
         let mut utf8_end = 0;
         let mut matched = 0;
@@ -143,7 +170,7 @@ impl AnsiHistory {
                 && pos >= utf8_end
                 && self.can_resume(view.slot(pos))
             {
-                common = Some(view.origin + pos as u64);
+                common = Some(pos);
             }
             if common.is_some() && matched <= shared_visible {
                 // 保留从公共起点开始的字节，不能按当前重放位置截掉跨界候选。
@@ -202,21 +229,12 @@ impl<'a> PreparedPattern<'a> {
         may_pause: bool,
         stopped: impl Fn() -> bool,
     ) -> Scan {
-        let origin = inner.write_position - inner.len as u64;
-        let end = self
-            .end_position
-            .unwrap_or(inner.write_position)
-            .clamp(origin, inner.write_position);
-        let start = self
-            .min_position
-            .unwrap_or(origin)
-            .clamp(origin, inner.write_position);
+        let view = Window::new(inner, self.min_position, self.end_position);
         let len = self.kmp.pattern.len();
         if len == 0 {
-            let at = (start - origin) as usize;
-            return Scan::Hit(at, at);
+            return Scan::Hit(view.start, view.start);
         }
-        if len > MAX_PATTERN_SIZE || end.saturating_sub(start) < len as u64 {
+        if len > MAX_PATTERN_SIZE || view.end.saturating_sub(view.start) < len {
             self.miss = None;
             return Scan::Miss;
         }
@@ -224,24 +242,17 @@ impl<'a> PreparedPattern<'a> {
         let previous = self
             .miss
             .take()
-            .filter(|m| Arc::ptr_eq(identity, &m.identity) && inner.write_position != u64::MAX);
+            .filter(|m| Arc::ptr_eq(identity, &m.identity));
         // 连续两次观察到同一区间，即使末尾字符不完整也无需重试。
         if previous
             .as_ref()
-            .is_some_and(|m| (m.origin, m.end) == (origin, end))
+            .is_some_and(|m| (m.origin, m.end) == (view.origin, view.position(view.end)))
         {
             self.miss = previous;
             return Scan::Miss;
         }
-        let view = Window {
-            data: &inner.data,
-            tail: inner.tail(),
-            origin,
-            start: (start - origin) as usize,
-            end: (end - origin) as usize,
-        };
         let mut cursor = self.resume(previous, view);
-        let from = (cursor.next - origin) as usize;
+        let from = view.offset(cursor.next).expect("游标已按当前窗口复核");
         let to = view.end;
         let mut utf8_end = from;
         let mut tentative = None;
@@ -265,7 +276,7 @@ impl<'a> PreparedPattern<'a> {
                     && (0xc2..=0xf4).contains(&byte)
                     && pos + byte.leading_ones() as usize > to
                 {
-                    cursor.next = origin + pos as u64;
+                    cursor.next = view.position(pos);
                     tentative = Some((cursor, ansi.positions.len()));
                 }
                 if !ansi.project(view, pos, byte, &mut cursor.state, &mut utf8_end)
@@ -273,7 +284,7 @@ impl<'a> PreparedPattern<'a> {
                 {
                     continue;
                 }
-                let position = origin + pos as u64;
+                let position = view.position(pos);
                 if tentative.is_none() && ansi.positions.len() == len {
                     ansi.positions.pop_front();
                 }
@@ -281,7 +292,9 @@ impl<'a> PreparedPattern<'a> {
             }
             if self.kmp.advance(&mut cursor.matched, byte) {
                 let first = match &self.ansi {
-                    Some(ansi) => (ansi.positions[ansi.positions.len() - len] - origin) as usize,
+                    Some(ansi) => view
+                        .offset(ansi.positions[ansi.positions.len() - len])
+                        .expect("可见位置已按当前窗口复核"),
                     None => pos + 1 - len,
                 };
                 self.count_scan(pos + 1 - from);
@@ -290,7 +303,7 @@ impl<'a> PreparedPattern<'a> {
         }
 
         self.count_scan(scanned - from);
-        let checked_end = origin + scanned as u64;
+        let checked_end = view.position(scanned);
         cursor.next = checked_end;
         if let (Some((saved, count)), Some(ansi)) = (tentative, &mut self.ansi) {
             cursor = saved;
@@ -298,7 +311,7 @@ impl<'a> PreparedPattern<'a> {
         }
         self.miss = Some(Miss {
             identity: identity.clone(),
-            origin,
+            origin: view.origin,
             end: checked_end,
             cursor,
         });
@@ -306,26 +319,31 @@ impl<'a> PreparedPattern<'a> {
     }
 
     fn resume(&mut self, previous: Option<Miss>, view: Window<'_>) -> Cursor {
-        if let Some(miss) = previous {
+        if let Some(miss) = previous
+            && let Some(next) = view.offset(miss.cursor.next)
+        {
             let mut cursor = miss.cursor;
             if view.origin == miss.origin {
                 return cursor;
             }
-            if view.origin < cursor.next {
+            if next > 0 {
                 let (suffix, checked) = match &mut self.ansi {
-                    Some(ansi) => ansi.common_suffix(view, cursor.next, &self.kmp),
-                    None => (Some(view.origin), 0),
+                    Some(ansi) => ansi.common_suffix(view, next, &self.kmp),
+                    None => (Some(0), 0),
                 };
                 self.count_scan(checked);
                 if let Some(suffix) = suffix {
-                    let retained = if let Some(ansi) = &mut self.ansi {
-                        while ansi.positions.front().is_some_and(|p| *p < suffix) {
-                            ansi.positions.pop_front();
-                        }
-                        ansi.positions.len()
-                    } else {
-                        (cursor.next - suffix) as usize
-                    };
+                    let retained =
+                        if let Some(ansi) = &mut self.ansi {
+                            while ansi.positions.front().is_some_and(|&p| {
+                                view.offset(p).is_none_or(|offset| offset < suffix)
+                            }) {
+                                ansi.positions.pop_front();
+                            }
+                            ansi.positions.len()
+                        } else {
+                            next - suffix
+                        };
                     // 已丢弃的前缀不能参与命中。按 KMP 失配链接退到仍完整保留的最长后缀。
                     while cursor.matched > retained {
                         cursor.matched = self.kmp.prefix[cursor.matched - 1];
@@ -338,7 +356,7 @@ impl<'a> PreparedPattern<'a> {
             ansi.restart(view.data.len());
             view.origin
         } else {
-            view.origin + view.start as u64
+            view.position(view.start)
         };
         Cursor {
             next,

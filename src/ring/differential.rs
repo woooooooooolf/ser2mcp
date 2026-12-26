@@ -7,14 +7,23 @@ struct Stream {
     ring: Arc<RingBuf>,
     capacity: usize,
     unread: Vec<u8>,
+    // 参考模型使用从零起算的线性坐标；只在进出被测接口时平移起点。
+    initial: u64,
     written: u64,
     lost: u64,
 }
 
 impl Stream {
     fn new(capacity: usize) -> Self {
+        Self::at(capacity, 0)
+    }
+
+    fn at(capacity: usize, initial: u64) -> Self {
+        let ring = RingBuf::new(capacity);
+        ring.inner.lock().unwrap().write_position = initial;
         Self {
-            ring: RingBuf::new(capacity),
+            ring,
+            initial,
             capacity,
             unread: Vec::new(),
             written: 0,
@@ -126,7 +135,10 @@ impl<'a> Query<'a> {
                 stream.written
             );
             assert_eq!(stream.ring.stats(), (stream.unread.len(), stream.lost));
-            assert_eq!(stream.ring.write_position(), stream.written);
+            assert_eq!(
+                stream.ring.write_position(),
+                stream.initial.wrapping_add(stream.written)
+            );
         }
     }
 }
@@ -243,6 +255,13 @@ fn prepared_query_rechecks_identity_bounds_and_a_new_unread_origin() {
 
 #[test]
 fn mixed_fifo_edits_match_a_fresh_linear_scan_after_each_step() {
+    // 同一串操作在普通位置和即将回绕的位置都必须与线性模型一致。
+    for initial in [0, u64::MAX - 13] {
+        mixed_trace(initial);
+    }
+}
+
+fn mixed_trace(initial: u64) {
     let pieces: &[&[u8]] = &[
         b"ABABABA",
         b"AABAAB",
@@ -286,8 +305,9 @@ fn mixed_fifo_edits_match_a_fresh_linear_scan_after_each_step() {
                         min,
                         end: None,
                     };
-                    let mut p = q.prepare();
-                    let mut s = Stream::new(cap);
+                    let mut p =
+                        PreparedPattern::new(needle, ansi, min.map(|v| initial.wrapping_add(v)));
+                    let mut s = Stream::at(cap, initial);
                     for _ in 0..96 {
                         match pick(20) {
                             0 => s.clear(),
@@ -297,7 +317,7 @@ fn mixed_fifo_edits_match_a_fresh_linear_scan_after_each_step() {
                                 let end = s.written.saturating_sub(pick(cap) as u64)
                                     + pick(cap + 4) as u64;
                                 q.end = Some(end);
-                                p = p.before(end);
+                                p = p.before(initial.wrapping_add(end));
                             }
                             _ => {
                                 let piece = pieces[pick(pieces.len())];

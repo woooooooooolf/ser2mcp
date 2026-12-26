@@ -115,14 +115,117 @@ fn stopped_mid_scan_never_commits_or_caches_a_partial_miss() {
 }
 
 #[test]
-fn saturated_positions_do_not_turn_a_changed_ring_into_a_cached_miss() {
+fn before_and_new_are_opposite_sides_of_the_same_wrapped_watermark() {
+    for ansi in [false, true] {
+        let ring = RingBuf::new(16);
+        ring.inner.lock().unwrap().write_position = u64::MAX - 3;
+        ring.push(b"OLD");
+        let boundary = ring.write_position();
+        assert_eq!(boundary, u64::MAX);
+        let mut late = PreparedPattern::new(b"NEW", ansi, None).before(boundary);
+        let mut fresh = PreparedPattern::new(b"NEW", ansi, Some(boundary));
+        assert_eq!(ring.find_and_take_prepared(&mut late, false).0, None);
+        ring.push(b"NEW");
+        // 饱和计数下两处水位相等，before 会误收 NEW，而 new 会漏掉它。
+        miss(&ring, &mut late);
+        assert_eq!(ring.write_position(), 2);
+        let mut crossing = PreparedPattern::new(b"DNE", ansi, Some(boundary));
+        miss(&ring, &mut crossing);
+        let mut old = PreparedPattern::new(b"OLD", ansi, None).before(boundary);
+        assert_eq!(ring.find_and_take_prepared(&mut old, false).0, Some(0));
+        assert_eq!(
+            ring.find_and_take_prepared(&mut fresh, true),
+            (Some(3), b"OLDNEW".to_vec(), 0)
+        );
+
+        ring.push(b"NEW");
+        miss(&ring, &mut late);
+        assert_eq!(ring.take_all().0, b"NEW");
+    }
+}
+
+#[test]
+fn future_bounds_clip_then_advance_on_the_other_side_of_zero() {
+    for ansi in [false, true] {
+        let ring = RingBuf::new(24);
+        ring.inner.lock().unwrap().write_position = u64::MAX - 3;
+        let future = ring.write_position().wrapping_add(5);
+        let mut from = PreparedPattern::new(b"XYZ", ansi, Some(future));
+        let mut until = PreparedPattern::new(b"XYZ", ansi, None).before(future);
+        ring.push(b"XYZ");
+        miss(&ring, &mut from);
+        assert_eq!(ring.find_and_take_prepared(&mut until, false).0, Some(0));
+        ring.push(b"AB");
+        assert_eq!(ring.write_position(), future);
+        miss(&ring, &mut from);
+        ring.push(b"XYZ!");
+        let mut spanning = PreparedPattern::new(b"ABX", ansi, None).before(future);
+        miss(&ring, &mut spanning);
+        assert_eq!(
+            ring.find_and_take_prepared(&mut from, true),
+            (Some(5), b"XYZABXYZ".to_vec(), 0)
+        );
+        assert_eq!(ring.take_all().0, b"!");
+    }
+}
+
+#[test]
+fn sliced_search_keeps_cross_wrap_offsets_and_a_fixed_end() {
+    for ansi in [false, true] {
+        let ring = RingBuf::new(SCAN_BYTES + 6);
+        let start = u64::MAX - SCAN_BYTES as u64;
+        ring.inner.lock().unwrap().write_position = start;
+        ring.push(&vec![b'x'; SCAN_BYTES - 2]);
+        ring.push(b"ABCDtail");
+        let end = ring.write_position();
+        let mut pattern = PreparedPattern::new(b"ABCD", ansi, Some(start)).before(end);
+        pause_after_first_slice(&ring, &mut pattern);
+        ring.push(b"late");
+        let mut late = PreparedPattern::new(b"late", ansi, None).before(end);
+        miss(&ring, &mut late);
+        let (at, bytes, lost) = ring.find_and_take_prepared(&mut pattern, true);
+        assert_eq!((at, lost), (Some(SCAN_BYTES - 6), 4));
+        assert!(bytes.ends_with(b"ABCD"));
+        assert_eq!(pattern.inspected, SCAN_BYTES as u64 + 2);
+        assert_eq!(ring.take_all().0, b"taillate");
+    }
+}
+
+#[test]
+fn ansi_replays_incomplete_utf8_across_zero_after_prefix_eviction() {
+    let ring = RingBuf::new(14);
+    ring.inner.lock().unwrap().write_position = u64::MAX - 8;
+    let mut pattern = PreparedPattern::new(b"AB\xe2\x9b\x84C", true, Some(u64::MAX - 6));
+    ring.push(b"zzxxxxAB");
+    miss(&ring, &mut pattern);
+    // E2 位于 MAX，9B 位于 0。收到 84 后 9B 是 UTF-8 续字节，不再解释为 CSI。
+    ring.push(b"\xe2\x9b");
+    miss(&ring, &mut pattern);
+    ring.push(b"\x84\x1b[0mC!");
+    let (at, bytes, lost) = ring.find_and_take_prepared(&mut pattern, true);
+    assert_eq!((at, lost), (Some(3), 3));
+    assert_eq!(bytes, b"xxxAB\xe2\x9b\x84\x1b[0mC");
+    assert_eq!(ring.take_all().0, b"!");
+}
+
+#[test]
+fn overflow_saturates_without_freezing_the_match_cursor() {
     let ring = RingBuf::new(4);
-    ring.inner.lock().unwrap().write_position = u64::MAX - 4;
+    {
+        let mut inner = ring.inner.lock().unwrap();
+        inner.write_position = u64::MAX - 4;
+        inner.overflow_total = u64::MAX - 1;
+    }
     let mut pattern = PreparedPattern::new(b"YES", true, None);
     ring.push(b"NO..");
-    assert_eq!(ring.find_and_take_prepared(&mut pattern, false).0, None);
+    miss(&ring, &mut pattern);
     ring.push(b"YES!");
-    assert_eq!(ring.find_and_take_prepared(&mut pattern, true).0, Some(0));
+    assert_eq!(
+        ring.find_and_take_prepared(&mut pattern, true),
+        (Some(0), b"YES".to_vec(), u64::MAX)
+    );
+    ring.push(b"12345");
+    assert_eq!(ring.take_all(), (b"2345".to_vec(), u64::MAX));
 }
 
 #[test]
