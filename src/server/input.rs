@@ -26,14 +26,13 @@ impl<'de, T: TryFrom<u64>, const MIN: u64, const MAX: u64, const DEFAULT: u64> D
     for Limit<T, MIN, MAX, DEFAULT>
 {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // JSON Schema 的 integer 也接受 1.0 或 1e2。先排除小数和越界，再转换，
-        // 防止浮点数 2^64 被 Rust 的饱和转换误当成 u64::MAX。
+        // stdio 在构造 Value 前精确归一化数值。其他入口传入的 f64
+        // 已无法还原原始有效位，只允许安全范围内的整数值。
         let number = serde_json::Number::deserialize(d)?;
         let n = if let Some(n) = number.as_u64() {
             n
         } else if let Some(n) = number.as_f64()
-            && n >= 0.0
-            && n < (u64::MAX as f64)
+            && (0.0..(1u64 << 53) as f64).contains(&n)
             && n.fract() == 0.0
         {
             n as u64

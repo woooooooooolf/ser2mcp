@@ -314,7 +314,16 @@ fn integer_fields_accept_exact_numbers_and_reject_saturation() {
             .0,
         u64::MAX
     );
-    for bad in ["-1", "1.5", "18446744073709551616", "1e30", "null"] {
+    // A caller supplying an already-rounded Value cannot establish the original digits.
+    for bad in [
+        "-1",
+        "1.5",
+        "9007199254740992.0",
+        "9007199254740993.0",
+        "18446744073709551616",
+        "1e30",
+        "null",
+    ] {
         assert!(serde_json::from_str::<Size>(bad).is_err(), "{bad}");
     }
 }

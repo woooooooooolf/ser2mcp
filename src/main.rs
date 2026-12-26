@@ -3,6 +3,8 @@
 //! 默认以 stdio 传输方式启动 MCP 服务器，供任何 MCP 客户端（AI 助手）调用；
 //! 也提供 `--list-ports` / `--version` / `--help` 等命令行辅助能力。
 
+mod number_input;
+
 use anyhow::Result;
 use rmcp::{ServiceExt, transport::stdio};
 use ser2mcp::{manager, server};
@@ -49,8 +51,9 @@ async fn run_server() -> Result<()> {
 
     tracing::info!("ser2mcp 启动：UART 串口 MCP 服务器 (stdio)");
 
+    let (input, output) = stdio();
     let service = server::Ser2Mcp::new()
-        .serve(stdio())
+        .serve(number_input::transport(input, output))
         .await
         .inspect_err(|e| tracing::error!("服务启动失败: {e:?}"))?;
 
