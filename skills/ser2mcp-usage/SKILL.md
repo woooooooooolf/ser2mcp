@@ -7,7 +7,11 @@ description: 通过 ser2mcp 的 uart_* MCP 工具操作 UART/COM 串口设备。
 
 ## 确认服务能力
 
-先检查 `tools/list`。目标工具的 `outputSchema.title` 应为 `Ser2McpResponseV1`，错误对象须声明以下九个必填字段，其中 `device_error` 允许字符串或 null。同名旧开发构建缺少该字段时，先切换到配套程序和 SKILL。
+**在 DeepSeek Harness（DSH）中**，若工具清单使用 `mcp__ser2mcp__` 前缀，把下文的 `uart_*` 映射为实际全名。例如状态查询用 `mcp__ser2mcp__uart_available`，续页用 `mcp__ser2mcp__uart_read`。只给工具名加一次前缀，参数不变。其他宿主按其实际清单调用。
+
+DSH 可能只呈现文本。成功时解析其中的 JSON，按 `ok` 和 `result` 判断。`MCP_TOOL_ERROR` 的消息若包含 JSON，查看 `error.code`、`error.written` 和 `error.device_error`。无法确认结果时先查状态，不重发。工具或技能重复时先排查旧服务器和同名的用户级技能。
+
+能查看 `tools/list` 时先核对契约。目标工具的 `outputSchema.title` 应为 `Ser2McpResponseV1`，错误对象须声明以下九个必填字段，其中 `device_error` 允许字符串或 null。同名旧开发构建缺少该字段时，先切换到配套程序和 SKILL。
 
 1. 先检查 JSON-RPC 协议错误。读取 `structuredContent`，若宿主只展示文本，则解析其中同一份 JSON。
 2. `ok=true` 对应 `isError=false`。读取 `result` 内的字段，例如 `result.ports`、`result.matched` 或 `result.snapshot`。下文省略 `result.` 前缀。仍需判断 `reason`、设备响应和进度。

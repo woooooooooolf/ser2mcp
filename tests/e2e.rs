@@ -138,6 +138,19 @@ async fn e2e_tool_registration_matches_shipped_skills() {
             source
         };
         assert!(skill.contains("Ser2McpResponseV1") && skill.contains("error.device_error"));
+        assert!(skill.contains("MCP_TOOL_ERROR") && skill.contains("mcp__ser2mcp__uart_available"));
+        // 宿主给模型看到的名称加前缀，服务的 tools/list 和参数表始终使用原生短名。
+        for alias in skill
+            .split('`')
+            .filter_map(|word| word.strip_prefix("mcp__ser2mcp__"))
+        {
+            if !alias.is_empty() {
+                assert!(
+                    tools.tools.iter().any(|t| t.name == alias),
+                    "{path} 中的 DSH 工具名无效：{alias}"
+                );
+            }
+        }
         assert!(skill.contains("`initialize`") && skill.contains("`instructions`"));
         assert!(skill.contains("实际入队") && skill.contains("`port_closing`"));
         let table = skill

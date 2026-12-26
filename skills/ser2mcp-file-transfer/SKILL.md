@@ -7,7 +7,11 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 ## 确认服务能力
 
-先看当前连接的 `tools/list`。确认所需工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，错误对象声明下文九个必填字段，其中 `device_error` 允许字符串或 null。缺少该字段的同名旧开发程序须使用配套 SKILL。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
+**在 DeepSeek Harness（DSH）中**，若工具清单使用 `mcp__ser2mcp__` 前缀，下文的文件工具分别对应 `mcp__ser2mcp__uart_send_estimate`、`mcp__ser2mcp__uart_send_file` 和 `mcp__ser2mcp__uart_send_cancel`。核对进度用 `mcp__ser2mcp__uart_available`。只给工具名加一次前缀，参数不变。其他宿主按其实际清单调用。
+
+若 DSH 只呈现文本，解析其中的 JSON，检查 `ok`、`result.reason` 和进度。`MCP_TOOL_ERROR` 的消息若含 JSON，查看 `error.code`、`error.written`、`error.chunks` 和 `error.device_error`。缺少回执时先查状态并与对端核实，不自动重发。
+
+能查看当前连接的 `tools/list` 时，确认所需工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，错误对象声明下文九个必填字段，其中 `device_error` 允许字符串或 null。缺少该字段的同名旧开发程序须使用配套 SKILL。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
 
 `isError=true`、`structuredContent.ok=false` 时读取 `structuredContent.error` 的 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks`、`snapshot` 和 `device_error`。协议错误、超时或取消也可能没有工具结果。收到错误时先核对设备，不自动重发。
 
@@ -92,7 +96,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 | `max_duration_ms` | 可选，1 到 18446744073709551615 毫秒。默认不限制。到期后停止提交新的写入，可能返回不足一片的进度。 |
 | `baudrate` | 只用于估算，默认 115200；应与实际串口波特率一致。 |
 
-工具参数按十进制原文精确判断整数。`1.0` 和 `1e2` 可用，非整数会被拒绝。大整数使用能保留完整有效位的客户端。stdio 的 JSON 请求每行最多 16 MiB，含行尾。
+工具参数按十进制原文精确判断整数。`1.0` 和 `1e2` 可用，非整数会被拒绝。大整数使用能保留完整有效位的客户端。DSH 等 JavaScript 宿主可能在发送前舍入超过 `2^53 - 1` 的整数，无法保证精度时不要用这些值进行长度对账。stdio 的 JSON 请求每行最多 16 MiB，含行尾。
 
 耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + max(est_chunks - 1, 0) × gap_ms`。`est_chunks` 按非空输出片计。Base64 收尾的补位或换行可独立成片，空文件和单输出片均无等待。
 
@@ -100,7 +104,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 Windows 的 `read_timeout_ms` 同时设置驱动写总超时常量和不超过 100 毫秒的读兜底。设为 0 时立即读且不设写总时限。不要用它代替传输时限。
 
-1 MiB 文件在 115200、8N1、`gap_ms=0` 下，text 估算约 91 秒，base64 约 123 秒，另需预留刷新和调度时间。仓库的 ZCode 清单设置了 `timeoutMs=90000`。若宿主将它用作单次调用时限，两种传输都超出预算。先核对宿主配置和 `uart_send_estimate`。
+1 MiB 文件在 115200、8N1、`gap_ms=0` 下，text 估算约 91 秒，base64 约 123 秒，另需预留刷新和调度时间。DSH 组合包设置 `toolCallTimeoutMs=600000`。长传输仍须计入排队、文件准备和驱动时间。仓库的 ZCode 清单设置了 `timeoutMs=90000`。若宿主将它用作单次调用时限，两种传输都超出预算。先核对宿主配置和 `uart_send_estimate`。
 
 长传输的时限选择：先用 estimate 取得 `est_time_ms`。若宿主工具超时已知，先确保它大于完整传输估算；`max_duration_ms` 可从 `max(est_time_ms × 1.5, est_time_ms + 30000)` 起步，并至少给宿主保留 5–10 秒返回余量。若宿主超时容不下估算与余量，应先提高宿主超时或缩小任务，而不是设置一个必然截断的短时限；被截断的 base64 流不能假定可直接续传。
 

@@ -1,8 +1,9 @@
 """离线测试平台包、DSH 目录入口和六个发布资产。"""
 import hashlib
 import json
-from pathlib import Path
 import os
+from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -99,6 +100,37 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(patch_text.count("!!js"), 2)
         for unsafe in ("--list-ports", ".dsh/", "process.cwd(", "process.env.", "node:child_process"):
             self.assertNotIn(unsafe, patch_text)
+
+    def test_directory_install_preserves_zcode_and_plain_stdio(self):
+        root = package.ROOT
+        plugin = json.loads((root / ".zcode-plugin/plugin.json").read_text(encoding="utf-8"))
+        market = json.loads((root / "marketplace.json").read_text(encoding="utf-8"))
+        entry = next(p for p in market["plugins"] if p["name"] == plugin["name"])
+        self.assertEqual(entry["source"], ".")
+        self.assertEqual(entry["version"], plugin["version"])
+        self.assertEqual(plugin["skills"], "skills")
+        self.assertEqual(plugin["mcpServers"]["ser2mcp"], {
+            "type": "stdio", "command": "${ZCODE_PLUGIN_ROOT}/bin/ser2mcp", "args": [], "timeoutMs": 90000,
+        })
+        for name in ("README.md", "README.en.md"):
+            guide = (root / name).read_text(encoding="utf-8")
+            examples = [json.loads(b) for b in re.findall(r"```json\n(.*?)\n```", guide, re.DOTALL)]
+            self.assertIn({"mcpServers": {"ser2mcp": {
+                "command": "/absolute/path/to/ser2mcp", "args": [],
+            }}}, examples)
+            self.assertIn("dsh-ser2mcp", guide)
+            self.assertIn("docs/DSH_INTEGRATION.md", guide)
+
+    def test_relative_guide_links_resolve_in_extracted_layout(self):
+        root = self.work / "guides"
+        package.assemble(root, self.target, LINUX, VERSION)
+        for guide in root.rglob("*.md"):
+            for link in re.findall(r"\]\(([^)\s]+)\)", guide.read_text(encoding="utf-8")):
+                if link.startswith(("https://", "http://", "mailto:", "#")):
+                    continue
+                path = (guide.parent / link.partition("#")[0]).resolve()
+                self.assertIn(root.resolve(), path.parents, (guide.name, link))
+                self.assertTrue(path.exists(), (guide.name, link))
 
     def test_package_fails_closed_for_missing_binary_documentation_or_existing_directory(self):
         root = self.work / "already here"

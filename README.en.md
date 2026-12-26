@@ -8,9 +8,9 @@
 
 ser2mcp is a local UART serial-port MCP server. It exposes port discovery, configuration, I/O, output matching, and file sending as standard MCP tools for AI clients that support stdio MCP servers.
 
-**Keep the program and SKILLs together.** The development tree still ships V1.0.2 in `bin/`. Its interface differs from the SKILLs in this tree. For development, build from source and use `skills/` from the same checkout. For a release, take both from one release archive.
+**Keep the program and SKILLs together.** For a release, use the executable and both skills from one platform archive. For development, build the program and use `skills/` from the same checkout. If `bin/` still contains V1.0.2, keep it separate from the newer skills.
 
-The two programs may report the same version. For this build, check `tools/list` for `outputSchema.title` equal to `Ser2McpResponseV1` and a required, nullable `device_error` field in the error object. Earlier development builds may share only the title. See the [MCP contract](docs/MCP_CONTRACT.md).
+Development and release builds may report the same version. For this build, check `tools/list` for `outputSchema.title` equal to `Ser2McpResponseV1` and a required, nullable `device_error` field in the error object. Earlier development builds may share only the title. See the [MCP contract](docs/MCP_CONTRACT.md).
 
 Prebuilt packages target Windows x64, Linux x64 and macOS ARM64. Build from source for other architectures.
 
@@ -52,13 +52,11 @@ Running `ser2mcp` without arguments starts the MCP stdio server. Generic client 
 
 Windows path example: `"command": "C:\\tools\\ser2mcp.exe"`. Logs go to stderr; set `RUST_LOG` to adjust the level (default: `info`).
 
-### DeepSeek-Harness Integration
+### DeepSeek Harness (DSH) directory installation
 
-Tell the Agent in DSH:
-
-> Install the program and SKILLs from the same [ser2mcp release archive](https://github.com/woooooooooolf/ser2mcp/releases) into DSH, following [docs/DSH_INTEGRATION.md](docs/DSH_INTEGRATION.md) to complete the deployment.
-
-The Agent should follow the configuration and directory conventions of the installed DSH version, register the stdio MCP server, and install both matching SKILLs.
+1. Download the platform archive and matching `.sha256` from [Releases](https://github.com/woooooooooolf/ser2mcp/releases). Verify the checksum and extract to a permanent versioned directory. Locate the directory containing `package.json`, `cordis.patch.yml`, the native executable and `skills/`. The V1.0.2 release and repository root lack this bundle entry point.
+2. In the DSH plugin manager, add a third-party plugin from that directory's absolute path. Confirm `dsh-ser2mcp`, enable the bundle and restart if prompted. Keep the directory in place. It supplies one local stdio server and both skills.
+3. Check `result.ports` with `mcp__ser2mcp__uart_list_ports`. An empty array is valid. Before upgrading, stop the old server, remove duplicate registrations and back up any manually installed copies of the skills outside the scanned directories. See the [DSH installation and migration guide](docs/DSH_INTEGRATION.md).
 
 ### ZCode Plugin Marketplace Install
 
@@ -119,7 +117,7 @@ The repository includes two portable Agent Skills:
 - [`ser2mcp-usage`](skills/ser2mcp-usage/SKILL.md): complete interactive-tool parameters, selection, encoding, completion detection, buffering, and recovery
 - [`ser2mcp-file-transfer`](skills/ser2mcp-file-transfer/SKILL.md): complete file-tool parameters, authorization, estimation, peer setup, EOF, cancellation, and end-to-end reconciliation
 
-The ZCode plugin loads both SKILLs. Claude Code, Codex, and other agents can mount `skills/` into their respective skill directories.
+Both the DSH bundle and the ZCode plugin load these two SKILLs. Claude Code, Codex, and other agents can mount `skills/` into their respective skill directories.
 
 Important semantic boundaries:
 
@@ -178,7 +176,7 @@ For example, an exchange that receives 12000 bytes returns `offset=0`, `bytes=81
 
 Async Rust applications can use `open_configured`, `available_async`, `clear_async` and `close_cancellable` to keep driver calls, status sampling and cleanup off Tokio workers. `open`, `available` and `clear` remain synchronous.
 
-Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](examples/loopback.rs).
+Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](https://github.com/woooooooooolf/ser2mcp/blob/main/examples/loopback.rs).
 
 ## CLI and conditional execution
 
