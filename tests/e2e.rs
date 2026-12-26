@@ -12,7 +12,20 @@ const CLOSED: &str = "COM_SER2MCP_NONEXISTENT";
 
 #[tokio::test]
 async fn e2e_tool_registration_matches_shipped_skills() {
-    let client = connect().await.expect("连接 ser2mcp 失败");
+    // 默认验证本次 Cargo 构建。发布流程显式传入压缩前的包目录，直接启动包内程序。
+    let package = std::env::var_os("SER2MCP_TEST_PACKAGE_DIR").map(|dir| {
+        std::path::PathBuf::from(dir)
+            .canonicalize()
+            .expect("发布包目录不存在")
+    });
+    let client = if let Some(root) = &package {
+        let binary = root.join(format!("ser2mcp{}", std::env::consts::EXE_SUFFIX));
+        assert!(binary.is_file(), "发布包缺少本平台程序");
+        common::connect_command(tokio::process::Command::new(binary)).await
+    } else {
+        connect().await
+    }
+    .expect("连接 ser2mcp 失败");
 
     // 响应结构与并发能力独立。宿主可通过 initialize 或工具描述确认运行中的实现。
     let info = client.peer_info().expect("缺少服务初始化结果");
@@ -50,10 +63,28 @@ async fn e2e_tool_registration_matches_shipped_skills() {
 
     // 直接比较仓库交付的两份 SKILL 和子进程实际公布的 Schema，避免另抄一份参数表。
     let mut documented = std::collections::BTreeSet::new();
-    for skill in [
-        include_str!("../skills/ser2mcp-usage/SKILL.md"),
-        include_str!("../skills/ser2mcp-file-transfer/SKILL.md"),
+    for (path, source) in [
+        (
+            "skills/ser2mcp-usage/SKILL.md",
+            include_str!("../skills/ser2mcp-usage/SKILL.md"),
+        ),
+        (
+            "skills/ser2mcp-file-transfer/SKILL.md",
+            include_str!("../skills/ser2mcp-file-transfer/SKILL.md"),
+        ),
     ] {
+        let packaged;
+        let skill = if let Some(root) = &package {
+            packaged = std::fs::read_to_string(root.join(path)).expect("发布包缺少 SKILL");
+            assert!(
+                packaged.lines().eq(source.lines()),
+                "发布包 {path} 与对应源码不一致"
+            );
+            packaged.as_str()
+        } else {
+            source
+        };
+        assert!(skill.contains("Ser2McpResponseV1") && skill.contains("error.device_error"));
         assert!(skill.contains("`initialize`") && skill.contains("`instructions`"));
         assert!(skill.contains("实际入队") && skill.contains("`port_closing`"));
         let table = skill
@@ -67,7 +98,10 @@ async fn e2e_tool_registration_matches_shipped_skills() {
             let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
             assert_eq!(cells.len(), 3, "{row}");
             let name = cells[0].trim_matches('`');
-            assert!(documented.insert(name), "SKILL 中重复列出 {name}");
+            assert!(
+                documented.insert(name.to_owned()),
+                "SKILL 中重复列出 {name}"
+            );
             let schema = &tools
                 .tools
                 .iter()
@@ -126,6 +160,37 @@ async fn e2e_tool_registration_matches_shipped_skills() {
         let output = tool.output_schema.as_ref().expect("缺少 outputSchema");
         assert_eq!(output["type"], "object");
         assert_eq!(output["title"], "Ser2McpResponseV1");
+        let error = &output["$defs"]["IoError"];
+        assert_eq!(output["properties"]["error"]["$ref"], "#/$defs/IoError");
+        let required = error["required"].as_array().unwrap();
+        let expected = [
+            "code",
+            "stage",
+            "message",
+            "field",
+            "written",
+            "consumed_bytes",
+            "chunks",
+            "snapshot",
+            "device_error",
+        ];
+        assert_eq!(required.len(), expected.len());
+        for name in expected {
+            assert!(
+                required.iter().any(|field| field == name),
+                "{} 缺少 {name}",
+                tool.name
+            );
+            assert!(error["properties"][name].is_object());
+        }
+        let types = error["properties"]["device_error"]["type"]
+            .as_array()
+            .unwrap();
+        assert_eq!(types.len(), 2);
+        assert!(types.contains(&json!("null")) && types.contains(&json!("string")));
+        // 入站转换最多预留 16 个可展开数字，新增参数时一起检查这个界限。
+        let fields = tool.input_schema["properties"].as_object().unwrap();
+        assert!(fields.values().filter(|f| f["type"] == "integer").count() <= 16);
         assert!(tool.annotations.is_some(), "{} 缺少 annotations", tool.name);
     }
     let file = tools

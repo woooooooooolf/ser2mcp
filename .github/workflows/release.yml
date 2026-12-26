@@ -46,15 +46,17 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
-      - name: 提取版本号
-        id: version
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
       - name: 构建 release 二进制
         run: cargo build --locked --release
+
+      - name: 核对标签、根包、程序版本与发布说明
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            python -X utf8 -B scripts/check_release.py "$GITHUB_REF_NAME" --binary target/release/ser2mcp.exe
+          else
+            python3 -B scripts/check_release.py "$GITHUB_REF_NAME" --binary target/release/ser2mcp
+          fi
 
       - name: 生成 Rust 文档
         run: cargo doc --locked --no-deps
@@ -62,7 +64,7 @@ jobs:
       - name: 组装发布包
         shell: bash
         run: |
-          VERSION="V${{ steps.version.outputs.version }}"
+          VERSION="V${GITHUB_REF_NAME#v}"
           PKG="release/${{ matrix.artifact }}-$VERSION"
           mkdir -p "$PKG/docs"
           if [ -f target/release/ser2mcp.exe ]; then
@@ -89,10 +91,16 @@ jobs:
           </html>
           EOF
 
+      - name: 启动包内程序，核对实际工具契约和配套 SKILL
+        shell: bash
+        run: |
+          PKG="release/${{ matrix.artifact }}-V${GITHUB_REF_NAME#v}"
+          SER2MCP_TEST_PACKAGE_DIR="$PKG" cargo test --locked --test e2e e2e_tool_registration_matches_shipped_skills -- --exact
+
       - name: 打包压缩
         shell: bash
         run: |
-          VERSION="V${{ steps.version.outputs.version }}"
+          VERSION="V${GITHUB_REF_NAME#v}"
           PKG="release/${{ matrix.artifact }}-$VERSION"
           if [ "$RUNNER_OS" = "Windows" ]; then
             powershell -NoProfile -Command "Compress-Archive -Path '$PKG' -DestinationPath '$PKG.zip' -CompressionLevel Optimal"
@@ -134,33 +142,16 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 提取版本号
-        id: version
+      - name: 核对标签与根包并提取唯一、非空的 CHANGELOG 版本段
         shell: bash
-        run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - name: 从 CHANGELOG 生成发布说明
-        shell: bash
-        run: |
-          VER="[${{ steps.version.outputs.version }}]"
-          awk -v ver="$VER" '
-            /^## / { if (in_section) exit; if (index($0, ver)) { in_section = 1; next } }
-            in_section && !/^\[[^]]+\]:/ { print }
-          ' CHANGELOG.md > release-notes.md
+        run: python3 -B scripts/check_release.py "$GITHUB_REF_NAME" --notes-file release-notes.md
 
       - name: 创建 GitHub Release 并上传压缩包
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          VERSION="V${{ steps.version.outputs.version }}"
+          VERSION="V${GITHUB_REF_NAME#v}"
           ASSETS=(dist/*.zip dist/*.tar.gz dist/*.sha256)
-          if [ -s release-notes.md ]; then
-            gh release create "${{ github.ref_name }}" "${ASSETS[@]}" \
-              --title "ser2mcp $VERSION" --notes-file release-notes.md
-          else
-            gh release create "${{ github.ref_name }}" "${ASSETS[@]}" \
-              --title "ser2mcp $VERSION" --generate-notes
-          fi
+          gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" --verify-tag \
+            --title "ser2mcp $VERSION" --notes-file release-notes.md

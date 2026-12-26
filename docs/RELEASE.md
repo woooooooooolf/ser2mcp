@@ -84,6 +84,8 @@ Release workflow 当前生成以下六个自定义资产：
 ## [X.Y.Z] - YYYY-MM-DD
 ```
 
+同一版本只能有一个标题，日期必须有效。正文从标题下一行开始，止于下一条二级标题或文件末尾，保留三级分类和变更条目，排除底部链接定义。只有空白、分类标题或版本链接时校验失败。不要把其它版本的变更放在同一段里。
+
 此时不得提前修改：
 
 - `reasonix-plugin.json`
@@ -120,9 +122,15 @@ Linux/macOS 使用：
 ./target/release/ser2mcp --version
 ```
 
-输出版本必须为目标版本。
+输出必须恰好为一行 `ser2mcp X.Y.Z`。在打 tag 前用第 3 节的目标标签名复核，脚本只在本地读取根包、发布说明和指定程序的版本。
 
-`tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。用独立的 JSON Schema Draft 2020-12 校验器验证每个工具的输入、输出和实际响应。修改契约时同步更新 [MCP 接口契约](MCP_CONTRACT.md)、SKILL、初始化提示、辅助客户端和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。
+```powershell
+python -B scripts/check_release.py $Tag --binary .\target\release\ser2mcp.exe
+```
+
+Linux/macOS 使用 `python3 -B scripts/check_release.py "vX.Y.Z" --binary ./target/release/ser2mcp`，将示例标签替换为目标标签。脚本使用 Python 标准库和 `cargo metadata --no-deps --format-version 1 --locked --offline`，从仓库根目录的 `Cargo.toml` 定位 `ser2mcp` 包。
+
+`tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。用独立的 JSON Schema Draft 2020-12 校验器验证每个工具的输入、输出和实际响应。修改契约时同步更新 [MCP 接口契约](MCP_CONTRACT.md)、SKILL、初始化提示、辅助客户端和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。当前开发构建保留 `Ser2McpResponseV1` 标识，错误对象须有九个必填字段，包含允许字符串或 null 的 `device_error`。
 
 Linux 常规测试包含 `tests/pty.rs`、`tests/pty_stdio.rs`、`tests/multiport.rs` 及 `tests/loopback.rs` 的软件回环，覆盖挂断唤醒、3 MiB 分页交付、断线后拒写和同一服务的双端口并发。可用 `TOKIO_WORKER_THREADS=1 cargo test --locked --test multiport` 单独验证文件发送时另一端口可交互与重开、同口写入有序，以及内核写入背压下另一端口仍能收发。验收记录中分别标注软件回环和真实硬件结果。
 
@@ -179,6 +187,23 @@ tag 已推送后不得自行移动、删除或重建；需要改写 tag 时必�
 ## 5. 等待并验证 GitHub Release
 
 tag push 会触发 `Release` workflow。必须等待三个 build job 和 publish job 全部成功。
+
+三个构建任务在打包前分别运行 `scripts/check_release.py`。脚本核对小写 `vX.Y.Z` 标签、根包版本和该平台刚构建的程序的 `--version` 输出，并检查第 4.1 节的发布说明。版本号各段除单独的 0 外不能有前导零。任一平台校验失败都会阻止发布。
+
+每个构建任务在压缩前用 `SER2MCP_TEST_PACKAGE_DIR` 指向本平台待打包目录。契约测试直接启动该目录下的程序，检查初始化提示、实际 `tools/list`、必填错误字段、两份 SKILL 与对应源码及参数表。这个测试不会打开串口。也可以在相同版本的源码目录中，将 `$PackageDir` 指向已解包的本平台产物复查。
+
+```powershell
+$previousPackage = $env:SER2MCP_TEST_PACKAGE_DIR
+try {
+    $env:SER2MCP_TEST_PACKAGE_DIR = (Resolve-Path -LiteralPath $PackageDir).Path
+    cargo test --locked --test e2e e2e_tool_registration_matches_shipped_skills -- --exact
+    if ($LASTEXITCODE) { throw "发布包契约检查失败" }
+} finally {
+    $env:SER2MCP_TEST_PACKAGE_DIR = $previousPackage
+}
+```
+
+`publish` 再次核对标签与根包，提取指定版本到 `release-notes.md`。目标版本缺失、重复、格式错误或正文为空时直接失败。只有校验成功后才调用 `gh release create --verify-tag --notes-file release-notes.md`，要求远端已有该标签，始终使用这一段说明。
 
 Release 验收条件：
 
@@ -291,7 +316,7 @@ Windows 可能因正在运行的 `bin/ser2mcp.exe` 而拒绝覆盖。此时先�
 - `bin/SHA256SUMS` 与三个实际二进制一致
 - Windows 二进制执行 `--version` 输出目标版本
 - Linux 文件为 ELF64 X64，macOS 文件为 Mach-O ARM64，Windows 文件为 PE X64
-- 三个仓库二进制与刚从 Release 解压的源文件哈希一致
+- 三个仓库二进制与刚从 Release 解压的源文件哈希一致，配套 SKILL 与源码一致。确认同步后再开放仓库在线和离线插件安装
 - `bin/ser2mcp` 内容和可执行位不变
 - `git diff --check` 通过
 - fmt、clippy、全部 feature 测试再次通过
