@@ -50,16 +50,6 @@ target/release/ser2mcp --list-ports
 
 Windows 路径示例：`"command": "C:\\tools\\ser2mcp.exe"`。日志写入 stderr，可用 `RUST_LOG` 调整级别，默认 `info`。
 
-**仓库插件安装前先核对版本。** 以下 Reasonix 和 ZCode 步骤只适用于已经[同步三平台程序和 SKILL](https://github.com/woooooooooolf/ser2mcp/blob/main/docs/RELEASE.md) 的仓库版本，包括本地离线副本。同一仓库中源码、文档和 `bin/` 可能分两步更新。同步完成前请用上面的 stdio 配置。
-
-### Reasonix 插件安装
-
-仓库根目录包含 `reasonix-plugin.json`，`bin/` 内含三平台预编译文件与 POSIX 启动脚本。Manifest 统一使用 `bin/ser2mcp`：Windows 自动解析同名 `ser2mcp.exe`，Linux/macOS 由脚本选择对应二进制。在 Reasonix 中让 Agent 执行：
-
-> Install the ser2mcp plugin package from https://github.com/woooooooooolf/ser2mcp. Use install_source with kind="auto" (or "plugin").
-
-安装后调用 `uart_list_ports` 验证；成功时查看 `result.ports`（V1.0.2 为 `ports`），空数组表示当前没有可枚举串口。离线安装时，把已核实同步的完整插件目录作为 `install_source` 的本地路径。
-
 ### DeepSeek-Harness 接入
 
 在 DSH 中对 Agent 说：
@@ -69,6 +59,8 @@ Windows 路径示例：`"command": "C:\\tools\\ser2mcp.exe"`。日志写入 stde
 Agent 应以当前 DSH 版本的配置和目录约定为准，完成 stdio MCP 服务器注册，并安装配套的两个 SKILL。
 
 ### ZCode 插件市场安装
+
+**安装前先核对版本。** 从仓库或本地副本安装时，请确认[三平台程序和 SKILL 已同步](https://github.com/woooooooooolf/ser2mcp/blob/main/docs/RELEASE.md)。同步完成前请用上面的 stdio 配置。
 
 仓库根目录的 `marketplace.json` 提供 ZCode 插件市场，插件清单位于 `.zcode-plugin/plugin.json`。在 ZCode 中打开 **设置 → 插件**，点击右上角 **创建 → 添加插件市场**，输入完整仓库地址 `https://github.com/woooooooooolf/ser2mcp`，然后安装并启用 `ser2mcp`。
 
@@ -125,7 +117,7 @@ Agent 应以当前 DSH 版本的配置和目录约定为准，完成 stdio MCP �
 - [`ser2mcp-usage`](skills/ser2mcp-usage/SKILL.md)：串口交互工具的完整参数、选择、编码、完成判定、缓冲与故障处理
 - [`ser2mcp-file-transfer`](skills/ser2mcp-file-transfer/SKILL.md)：文件工具的完整参数、发送授权、估算、接收端准备、EOF、取消和端到端对账
 
-Reasonix 与 ZCode 安装插件后会同时获得这两个 SKILL。Claude Code、Codex 等 Agent 可把 `skills/` 挂载到各自的技能目录。
+安装 ZCode 插件时会一并加载这两个 SKILL。Claude Code、Codex 等 Agent 可把 `skills/` 挂载到各自的技能目录。
 
 最重要的语义边界：
 

@@ -16,7 +16,7 @@
 
 - 只有得到明确发布授权后，才能创建 tag 或 GitHub Release。
 - tag 必须指向“发布准备提交”，不能指向后续的二进制同步提交。
-- `reasonix-plugin.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 和 `bin/` 在远端 Release 成功前保持上一版本。
+- `.zcode-plugin/plugin.json`、`marketplace.json` 和 `bin/` 在远端 Release 成功前保持上一版本。
 - 仓库 `bin/` 只能使用对应 tag 的 GitHub Release 资产；本地 `target/release/` 不能替代远端产物。
 - 下载的压缩包必须先通过配套 `.sha256` 校验，再提取和复制二进制。
 - `bin/ser2mcp` 是多平台入口文件，发布同步时不得替换或修改。
@@ -43,7 +43,7 @@ Release workflow 当前生成以下六个自定义资产：
 
 工作流会在构建前核对 `RUNNER_ARCH`。架构与名称不一致时必须失败，不能发布错误标注的产物。
 
-每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`docs/MCP_CONTRACT.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。Release 包不包含 `reasonix-plugin.json`、`.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
+每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`docs/MCP_CONTRACT.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。Release 包不包含 `.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
 
 ## 3. 发布前置检查
 
@@ -88,7 +88,6 @@ Release workflow 当前生成以下六个自定义资产：
 
 此时不得提前修改：
 
-- `reasonix-plugin.json`
 - `.zcode-plugin/plugin.json`
 - `marketplace.json`
 - `bin/ser2mcp.exe`
@@ -287,7 +286,7 @@ $LauncherHashBefore = (Get-FileHash -Algorithm SHA256 -LiteralPath 'bin/ser2mcp'
 
 提取压缩包后，将三个平台二进制复制到上表目标，并执行以下更新：
 
-1. 把 `reasonix-plugin.json`、`.zcode-plugin/plugin.json` 与 `marketplace.json` 中插件条目的 `version` 同步更新为 `X.Y.Z`。
+1. 把 `.zcode-plugin/plugin.json` 的 `version` 与 `marketplace.json` 中对应插件条目的 `version` 同步更新为 `X.Y.Z`。
 2. 核对 `.zcode-plugin/plugin.json` 与 `marketplace.json` 插件条目的 `name`、`version`、`description` 和 `description_i18n` 完全一致；市场顶层 `name` / `owner` 以及插件 `source` 仍指向既有仓库结构。
 3. 重建 `bin/SHA256SUMS`，内容顺序和格式保持为：
 
@@ -302,7 +301,7 @@ $LauncherHashBefore = (Get-FileHash -Algorithm SHA256 -LiteralPath 'bin/ser2mcp'
 Windows 可能因正在运行的 `bin/ser2mcp.exe` 而拒绝覆盖。此时先精确确认占用进程的 `ExecutablePath`：
 
 - 只处理确实来自当前仓库 `bin/ser2mcp.exe` 的实例。
-- 不得误停 Reasonix 安装目录或其它仓库中的 ser2mcp。
+- 不得误停客户端安装目录或其他仓库中的 ser2mcp。
 - 不得在未确认串口会话状态时强杀进程；需要中断活动实例时先取得确认。
 - 最终不得在仓库留下 `.old`、`.new` 或临时下载文件。
 
@@ -310,8 +309,7 @@ Windows 可能因正在运行的 `bin/ser2mcp.exe` 而拒绝覆盖。此时先�
 
 至少完成：
 
-- `reasonix-plugin.json` 可解析，版本为 `X.Y.Z`，command 仍为 `bin/ser2mcp`
-- `.zcode-plugin/plugin.json` 与 `marketplace.json` 均可解析，两个插件版本都为 `X.Y.Z`，重复的名称和描述字段一致
+- `.zcode-plugin/plugin.json` 与 `marketplace.json` 均可解析，ZCode 插件清单和市场条目的版本都为 `X.Y.Z`，重复的名称和描述字段一致
 - ZCode MCP command 仍为 `${ZCODE_PLUGIN_ROOT}/bin/ser2mcp`，市场插件 `source` 仍为 `.`
 - `bin/SHA256SUMS` 与三个实际二进制一致
 - Windows 二进制执行 `--version` 输出目标版本
@@ -321,10 +319,9 @@ Windows 可能因正在运行的 `bin/ser2mcp.exe` 而拒绝覆盖。此时先�
 - `git diff --check` 通过
 - fmt、clippy、全部 feature 测试再次通过
 
-期望此阶段仅修改七个文件：
+此阶段仅同步以下六个文件。
 
 ```text
-reasonix-plugin.json
 .zcode-plugin/plugin.json
 marketplace.json
 bin/SHA256SUMS
@@ -336,7 +333,7 @@ bin/ser2mcp-macos
 ### 6.5 创建二进制同步提交并等待 CI
 
 ```powershell
-git add -- reasonix-plugin.json .zcode-plugin/plugin.json marketplace.json bin/SHA256SUMS bin/ser2mcp.exe bin/ser2mcp-linux bin/ser2mcp-macos
+git add -- .zcode-plugin/plugin.json marketplace.json bin/SHA256SUMS bin/ser2mcp.exe bin/ser2mcp-linux bin/ser2mcp-macos
 git commit -m "构建：更新 VX.Y.Z 预编译二进制"
 git push origin main
 $BinaryCommit = git rev-parse HEAD
@@ -360,7 +357,7 @@ git for-each-ref --format="%(objectname) %(objecttype) %(*objectname) %(*objectt
 - tag 仍指向发布准备提交，不是二进制同步提交
 - Release workflow 和二进制同步后的 CI 均成功
 - Release 非 draft、非 prerelease，六个资产与说明完整
-- 当前仓库 Reasonix / ZCode 插件版本、三个 `bin` 二进制和 `bin/SHA256SUMS` 一致
+- 当前仓库 ZCode 插件版本、三个 `bin` 二进制和 `bin/SHA256SUMS` 一致
 
 ## 8. 必须停止并报告的情况
 
@@ -380,13 +377,13 @@ git for-each-ref --format="%(objectname) %(objecttype) %(*objectname) %(*objectt
 
 - [ ] 已取得创建 tag 和 Release 的明确授权
 - [ ] `main` 干净且与 `origin/main` 分歧 `0 0`
-- [ ] Cargo/lock/CHANGELOG 已更新，Reasonix / ZCode 插件清单与 `bin` 尚未提前更新
+- [ ] Cargo/lock/CHANGELOG 已更新，ZCode 插件清单与 `bin` 尚未提前更新
 - [ ] 本地发布门禁通过；相关串口改动已完成硬件验证
 - [ ] 发布准备提交已推送，精确提交的三平台 CI 成功
 - [ ] annotated tag 已推送，peeled commit 正确
 - [ ] Release workflow 成功，说明和六个资产通过验收
 - [ ] 三个远端压缩包的 sidecar SHA-256 校验通过
-- [ ] Reasonix / ZCode 插件版本和三个 `bin` 二进制已用远端产物更新，ZCode 两份 JSON 的重复字段一致
+- [ ] ZCode 插件版本和三个 `bin` 二进制已用远端产物更新，ZCode 两份 JSON 的重复字段一致
 - [ ] `bin/SHA256SUMS` 已重建，`bin/ser2mcp` 未改变
 - [ ] 二进制同步提交已推送，精确提交的三平台 CI 成功
 - [ ] 最终工作区干净，远端分歧 `0 0`
