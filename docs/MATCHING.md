@@ -33,11 +33,25 @@ cargo test --locked --lib server::multiport_tests
 
 ## 同机性能对照
 
+[复验脚本](../scripts/compare_matching.py) 固定了第五阶段的两个提交。对照组 `prior` 采用 `97b7762ade60ce0d7e1561495f99adbd2c25b32f`，仅把 `src/ring/benchmark.rs` 换成目标组 `after` 的版本，以补齐 `rolling_offset` 场景。目标组采用 `4a0422bdad2d4d138e860cc0a39de6d3be2b98a3`。两组均使用内存数据，无需串口。
+
+**复验历史结果**时，先从含这两个本地 Git 对象的仓库导出输入。第二步只使用导出的文件，可在没有 `.git` 的机器上运行。示例使用 Python 3；每次 `--output` 必须指定尚不存在的目录。
+
+```bash
+python -B scripts/compare_matching.py --prepare-only --output target/matching-inputs
+python -B scripts/compare_matching.py --archives target/matching-inputs/inputs --output target/matching-run --runs 5
+```
+
+- `--prepare-only` 不调用 Cargo。随包提供脚本与整个 `inputs/` 目录即可保留两份原始输入。每个 tar 包包含对应提交的 Rust 源码、测试（含共享 Schema 校验器）、Cargo 清单和锁文件，以及编译测试时嵌入的文档和技能文件。脚本核对提交标识及逐文件 SHA-256 清单的摘要。缺少提交、内容不符或输入被交换时会停止。
+- 实测需要已安装的 Rust 工具链、平台构建依赖及本地 Cargo 依赖缓存。脚本在独立源码和构建目录中分别执行 `cargo test --release --lib --offline --locked --no-run`，再交替运行两组相同的库测试。编译时间不计入测试进程的 CPU 时间。
+- 在结果目录检查 `manifest.json` 的 `status`。只有 `completed` 表示两组测量都已完成。清单记录提交、源码和二进制摘要、命令、工作目录及退出码。`benchmark.patch` 展示对照组唯一的源码补丁，`cargo.txt` 与 `rustc.txt` 记录工具链。`*-build.jsonl`、`*.stderr` 和 `prior-1.log` 等保留原始输出。`median.json` 汇总 27 项中位数，`before` 对应 `prior`，`cpu_s` 为单轮整个测试进程的用户态与内核态 CPU 秒数。
+- 历史附件中的 `measure.py` 会按当前工作树构建并覆盖同名日志，请保留它作为原始记录，复验使用上述脚本。
+
+**仅测当前源码**时可直接运行下列命令。结果只代表当前版本。
+
 ```bash
 cargo test --release --locked --lib ring::benchmark::fragmented_stream -- --ignored --exact --nocapture --test-threads=1
 ```
-
-[专项基准](../src/ring/benchmark.rs) 只使用内存，不打开设备。比较时使用同一平台、工具链、优化参数和基准文件，分别重复多轮，取各项指标的中位数。首轮编译耗时不计入。若需比较 CPU 时间，先用 `cargo test --release --locked --lib --no-run` 生成测试二进制，再直接以相同测试过滤器和参数运行它，单独记录测试进程的用户态及内核态 CPU 时间。
 
 | 输出 | 工作负载和单位 |
 |---|---|
