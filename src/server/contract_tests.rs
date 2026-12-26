@@ -359,8 +359,6 @@ fn documented_responses_and_failure_vocabulary_match_the_wire() {
     }
     for guide in [
         docs,
-        include_str!("../../README.md"),
-        include_str!("../../README.en.md"),
         include_str!("../../skills/ser2mcp-usage/SKILL.md"),
         include_str!("../../skills/ser2mcp-file-transfer/SKILL.md"),
     ] {
@@ -371,6 +369,34 @@ fn documented_responses_and_failure_vocabulary_match_the_wire() {
             "isError",
         ] {
             assert!(guide.contains(word), "接入说明缺少 {word}");
+        }
+    }
+}
+
+#[test]
+fn readmes_list_registered_tools_and_link_to_detailed_guides() {
+    let tools = Ser2Mcp::router().list_all();
+    let mut expected: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    expected.sort_unstable();
+
+    for (file, readme) in [
+        ("README.md", include_str!("../../README.md")),
+        ("README.en.md", include_str!("../../README.en.md")),
+    ] {
+        let mut listed: Vec<_> = readme
+            .lines()
+            .filter(|row| row.starts_with('|'))
+            .flat_map(|row| row.split('`').skip(1).step_by(2))
+            .filter(|name| name.starts_with("uart_"))
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, expected, "{file} 的工具表与注册清单不一致");
+        for path in [
+            "docs/MCP_CONTRACT.md",
+            "skills/ser2mcp-usage/SKILL.md",
+            "skills/ser2mcp-file-transfer/SKILL.md",
+        ] {
+            assert!(readme.contains(&format!("]({path})")), "{file} 缺少 {path}");
         }
     }
 }

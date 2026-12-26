@@ -143,7 +143,7 @@ Linux 和 macOS 使用 `python3 -X utf8 -B scripts/package_release.py --tag "$Ta
 
 Linux 常规测试包含 `tests/pty.rs`、`tests/pty_stdio.rs`、`tests/multiport.rs` 及 `tests/loopback.rs` 的软件回环，覆盖挂断唤醒、3 MiB 分页交付、断线后拒写和同一服务的双端口并发。可用 `TOKIO_WORKER_THREADS=1 cargo test --locked --test multiport` 单独验证文件发送时另一端口可交互与重开、同口写入有序，以及内核写入背压下另一端口仍能收发。验收记录中分别标注软件回环和真实硬件结果。
 
-匹配路径变更时按 [分片匹配复验说明](MATCHING.md) 运行参考比对与优化构建基准。手动基准默认忽略，单独按名称运行，不访问设备。Linux 上先执行 `cargo build --locked`，再运行 Python 测试以覆盖实际 CLI、双语 README 中的就绪条件和 SKILL 的终端恢复示例。示例验收需要 GNU Coreutils。`latency_probe` 实测会发送 Linux Shell 命令，只有显式指定授权端口才可使用。
+匹配路径变更时按 [分片匹配复验说明](MATCHING.md) 运行参考比对与优化构建基准。手动基准默认忽略，单独按名称运行，不访问设备。Linux 上先执行 `cargo build --locked`，再运行 Python 测试。测试会用实际 CLI 验证串口操作 SKILL 中的就绪条件，并检查文件传输 SKILL 的终端恢复示例。示例验收需要 GNU Coreutils。`latency_probe` 实测会发送 Linux Shell 命令，只有显式指定授权端口才可使用。
 
 如果本次变更影响串口读写、缓冲、超时、取消或文件传输语义，还必须执行真实 TX-RX 回环测试：
 

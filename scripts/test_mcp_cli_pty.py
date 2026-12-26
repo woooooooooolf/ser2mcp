@@ -163,13 +163,11 @@ class CliPtyTest(unittest.TestCase):
         self.assertEqual((progress["sent_bytes"], progress["chunks"]), (len(body), 3))
 
     def test_published_action_sequence_never_sends_go_without_ready(self):
-        def plan(readme):
-            text = (ROOT / readme).read_text(encoding="utf-8")
-            example = text.split("<!-- cli-guard-example -->\n```json\n", 1)[1].split("\n```", 1)[0]
-            return json.loads(example)
-
-        actions = plan("README.md")
-        self.assertEqual(actions, plan("README.en.md"))
+        skill = ROOT / "skills" / "ser2mcp-usage" / "SKILL.md"
+        text = skill.read_text(encoding="utf-8")
+        marker = "<!-- cli-guard-example -->\n```json\n"
+        self.assertEqual(text.count(marker), 1)
+        actions = json.loads(text.split(marker, 1)[1].split("\n```", 1)[0])
         for action in actions:
             self.assertEqual(action["args"]["port"], "COM3")
             action["args"]["port"] = self.name

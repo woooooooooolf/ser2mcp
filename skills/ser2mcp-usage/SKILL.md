@@ -177,6 +177,18 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - 两个 expect 默认要求 `matched=true`。等待就绪时可在动作顶层添加 `"require":{"read_error":null,"overflow_delta":0}`。若明确期待超时，使用 `"require":{"reason":"timeout","read_error":null}`。单独设置 `matched=false` 也可能接受设备断线。
 - 每项条件只对首个业务结果做严格相等检查。`require_failed` 时从 `error.result` 核实实际命中、已写入量及快照，后续动作与续页已停止。当前动作可能已写入或自动回复。必须先检查结果再决定是否回复时，先用 `uart_expect`，不要预先安排自动回复。
 
+在源码仓库中运行 `python3 -B scripts/mcp_cli.py <程序路径> '<动作数组 JSON>'`。平台压缩包不含此脚本。以下示例仅适用于已授权且约定了 `ARM`、`READY` 和 `GO` 的设备。将 `COM3` 替换为实际端口。只有收到完整的 `\r\nREADY\r\n` 且未发生读错或溢出时，才发送 `GO`。
+
+<!-- cli-guard-example -->
+```json
+[
+  {"tool":"uart_open","args":{"port":"COM3"},"require":{"input_discarded":true,"read_error":null}},
+  {"tool":"uart_expect","args":{"port":"COM3","data":"ARM","mode":"text","pattern":"\r\nREADY\r\n","pattern_mode":"text","match_scope":"new","read_mode":"text-escaped","timeout_ms":5000},"follow_pages":true,"require":{"read_error":null,"overflow_delta":0}},
+  {"tool":"uart_write","args":{"port":"COM3","mode":"text","data":"GO"}},
+  {"tool":"uart_close","args":{"port":"COM3"}}
+]
+```
+
 ## 取消与失败恢复
 
 - 需要确认新命令的结果时选 `match_scope="new"`，并避开输入回显。等待已发生的启动或传输结束事件时保留 `buffer`。`timeout_ms=0` 只检查本轮探测开始时已到且仍保留的字节，后台扫描期间迟到的标记不会触发回复。
