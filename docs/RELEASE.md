@@ -137,7 +137,7 @@ Linux/macOS 使用 `python3 -B scripts/check_release.py "vX.Y.Z" --binary ./targ
 python -X utf8 -B scripts/package_release.py --tag $Tag --output target/release-check
 ```
 
-Linux 和 macOS 使用 `python3 -X utf8 -B scripts/package_release.py --tag "$Tag" --output target/release-check`。更改 DSH 接入时，解压后还应按[接入指南](DSH_INTEGRATION.md)核对固定目录安装、工具命名、两份技能与启停。普通 CI 不修改或依赖本机 DSH 配置。
+Linux 和 macOS 使用 `python3 -X utf8 -B scripts/package_release.py --tag "$Tag" --output target/release-check`。更改 DSH 接入时，解压后还应按[接入指南](DSH_INTEGRATION.md)核对固定目录安装、工具命名、两份技能与启停。普通 CI 不修改或依赖本机 DSH 配置。可参考 [DSH 目录安装验收](../CONTRIBUTING.md#dsh-目录安装验收)，用 `scripts/check_dsh.mjs` 在临时 profile 中运行真实宿主测试。
 
 `tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。用独立的 JSON Schema Draft 2020-12 校验器验证每个工具的输入、输出和实际响应。修改契约时同步更新 [MCP 接口契约](MCP_CONTRACT.md)、SKILL、初始化提示、辅助客户端和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。当前开发构建保留 `Ser2McpResponseV1` 标识，错误对象须有九个必填字段，包含允许字符串或 null 的 `device_error`。
 
