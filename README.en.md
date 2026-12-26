@@ -52,16 +52,6 @@ Running `ser2mcp` without arguments starts the MCP stdio server. Generic client 
 
 Windows path example: `"command": "C:\\tools\\ser2mcp.exe"`. Logs go to stderr; set `RUST_LOG` to adjust the level (default: `info`).
 
-**Check the repository revision before installing a plugin.** The Reasonix and ZCode instructions below require a revision with [synchronized binaries and SKILLs](https://github.com/woooooooooolf/ser2mcp/blob/main/docs/RELEASE.md), including for offline copies. Source and plugin binaries update in separate steps. Until synchronization is complete, use the stdio configuration above.
-
-### Reasonix Plugin Install
-
-The repository root contains `reasonix-plugin.json`; `bin/` contains prebuilt files for all three platforms plus a POSIX launcher. The manifest consistently uses `bin/ser2mcp`: Windows resolves the matching `ser2mcp.exe`, while Linux/macOS use the script to select their platform binary. Ask the Reasonix agent to run:
-
-> Install the ser2mcp plugin package from https://github.com/woooooooooolf/ser2mcp. Use install_source with kind="auto" (or "plugin").
-
-Verify the installation with `uart_list_ports`. An empty `result.ports` array (`ports` on V1.0.2) is a valid result when no ports are enumerable. For offline installation, pass a verified, synchronized plugin directory to `install_source` as a local path.
-
 ### DeepSeek-Harness Integration
 
 Tell the Agent in DSH:
@@ -71,6 +61,8 @@ Tell the Agent in DSH:
 The Agent should follow the configuration and directory conventions of the installed DSH version, register the stdio MCP server, and install both matching SKILLs.
 
 ### ZCode Plugin Marketplace Install
+
+**Check the revision before installing.** For both online and offline installations, use a revision with [synchronized binaries and SKILLs](https://github.com/woooooooooolf/ser2mcp/blob/main/docs/RELEASE.md). Until synchronization is complete, use the stdio configuration above.
 
 The root `marketplace.json` exposes this repository as a ZCode plugin marketplace, with the plugin manifest at `.zcode-plugin/plugin.json`. In ZCode, open **Settings → Plugins**, choose **Create → Add Marketplace**, enter the full repository URL `https://github.com/woooooooooolf/ser2mcp`, then install and enable `ser2mcp`.
 
@@ -127,7 +119,7 @@ The repository includes two portable Agent Skills:
 - [`ser2mcp-usage`](skills/ser2mcp-usage/SKILL.md): complete interactive-tool parameters, selection, encoding, completion detection, buffering, and recovery
 - [`ser2mcp-file-transfer`](skills/ser2mcp-file-transfer/SKILL.md): complete file-tool parameters, authorization, estimation, peer setup, EOF, cancellation, and end-to-end reconciliation
 
-Reasonix and ZCode install both SKILLs with the plugin. Claude Code, Codex, and other agents can mount `skills/` into their respective skill directories.
+The ZCode plugin loads both SKILLs. Claude Code, Codex, and other agents can mount `skills/` into their respective skill directories.
 
 Important semantic boundaries:
 
