@@ -32,22 +32,24 @@ ser2mcp 是一个本地 UART 串口 MCP 服务器，把串口枚举、配置、�
 
 <!-- dsh-install-release -->
 ```text
-请在当前 DSH profile 中安装 ser2mcp。
-先检查旧组合包、同名 ser2mcp 服务和同名技能。若有冲突、无法核实或缺少 plugin_manager，停止并说明原因。
-需要授权时只请求本次操作的批准，不删除旧配置、不覆盖文件、不绕过兼容性检查。
+请在当前 DSH profile 安装 ser2mcp。
+用 plugin_manager 分页查完 list_bundles，核对已装包、mcp__ser2mcp__* 工具、
+同名服务配置（含停用项）及用户和工作区同名技能。冲突、来源不明或无法检查就停止并报告。
+只申请单次授权，不删除旧配置、不覆盖文件、不绕过检查。
 
-仅从 https://github.com/woooooooooolf/ser2mcp/releases 选择与 DSH Host 系统和 CPU 匹配的最新正式平台包。
-用同一发布的同名 .sha256 文件核对压缩包文件名和 SHA-256 摘要。校验失败或目标目录已存在时停止，否则解压到新的固定版本目录。
-确认 package.json 的 name 为 dsh-ser2mcp，版本与发布一致，平台和 engines.dsh 兼容，
-且同一目录含 cordis.patch.yml、原生程序和 skills/ 下的两份技能。
-无兼容包或任一检查失败就停止并报告，不自行制作插件、不改用手动注册。
+仅从 https://github.com/woooooooooolf/ser2mcp/releases 获取适合 DSH Host 系统和 CPU 的最新正式包及同名 .sha256。
+核对文件名和 SHA-256。校验失败或目标目录已存在即停止并报告。解压到长期保留的独立版本目录。
+避开临时目录和不受信任者可写的目录，安装后不移动或删除。
+核对 package.json 中的包名 dsh-ser2mcp、发布版本、平台和 engines.dsh，
+确认有 cordis.patch.yml、原生程序及两份技能。检查失败或无兼容包即停止并报告，不自制替代包。
 
-使用 plugin_manager，action 设为 install_bundle，target 为上述目录的绝对路径，enabled 为 true。
-不要另注册 MCP 或复制技能。检查 application 和可选的 nextStep。
-若需重启，先告知我，等重启后再验收。其他未生效情况请停止并报告。
-生效后确认只有一个 ser2mcp 服务，提供 14 个工具，且 ser2mcp-usage 和 ser2mcp-file-transfer 均来自该包。
-验收串口服务时只调用 mcp__ser2mcp__uart_available，参数为 {"port":"SER2MCP_TEST_UNOPENED"}。
-预期 ok=true 且 result.open=false。不操作真实串口。报告版本、目录、验收结果和未核实项。
+用 plugin_manager，action=install_bundle，target 为目录绝对路径，enabled=true。不要另注册 MCP 或复制技能。
+查看 application 和可选的 nextStep。若为 restart-required，报告“已登记，待重启”并停止，重启后由我单独验收。
+其他未生效情况也停止并报告。
+
+生效后确认仅一个 ser2mcp 服务提供 14 个工具，ser2mcp-usage 和 ser2mcp-file-transfer 均来自该包。
+对串口服务只调用 mcp__ser2mcp__uart_available，参数 {"port":"SER2MCP_TEST_UNOPENED"}。
+预期 ok=true 且 result.open=false。不操作真实串口。报告版本、目录、结果和未核实项。
 ```
 
 <details>
@@ -57,17 +59,23 @@ ser2mcp 是一个本地 UART 串口 MCP 服务器，把串口枚举、配置、�
 
 <!-- dsh-install-local -->
 ```text
-请在当前 DSH profile 中仅从我已校验的本地目录「<绝对路径>」安装 ser2mcp，不下载其他版本。
-先排查旧组合包、同名服务和技能，再核对 package.json 的 name 为 dsh-ser2mcp，平台和 engines.dsh 兼容，
-且该目录含 cordis.patch.yml、原生程序和两份技能。
-有冲突、无法核实或缺少 plugin_manager 时停止并报告，不覆盖、不删除、不绕过检查。
-需要授权时只请求本次操作的批准。若该目录的组合包已启用且无冲突，直接验收。
-首次安装使用 plugin_manager，action 设为 install_bundle，target 为该目录的绝对路径，enabled 为 true。
-不要另注册 MCP 或复制技能。检查 application 和可选的 nextStep。
-若需重启，先告知我，等重启后再验收。其他未生效情况请停止并报告。
-生效后确认只有一个 ser2mcp 服务，提供 14 个工具，且 ser2mcp-usage 和 ser2mcp-file-transfer 均来自该包。
-验收串口服务时只用 mcp__ser2mcp__uart_available 查询 {"port":"SER2MCP_TEST_UNOPENED"}，
-确认 ok=true 且 result.open=false。不操作真实串口。报告版本、目录、验收结果和未核实项。
+请在当前 DSH profile 仅从已校验的本地目录「<绝对路径>」安装 ser2mcp，不另下载。
+用 plugin_manager 分页查完 list_bundles，核对已装包、mcp__ser2mcp__* 工具、
+同名服务配置（含停用项）及用户和工作区同名技能。冲突、来源不明或无法检查就停止并报告。
+只申请单次授权，不删除旧配置、不覆盖文件、不绕过检查。
+
+若目录为临时目录或不受信任者可写，停止并报告。安装后保留原目录。
+核对 package.json 中的包名 dsh-ser2mcp、Host 系统、CPU 和 engines.dsh，
+确认有 cordis.patch.yml、原生程序及两份技能。缺失或不兼容即停止并报告。
+该目录的组合包已生效且无冲突时，直接验收。
+
+用 plugin_manager，action=install_bundle，target 为目录绝对路径，enabled=true。不要另注册 MCP 或复制技能。
+查看 application 和可选的 nextStep。若为 restart-required，报告“已登记，待重启”并停止，重启后由我单独验收。
+其他未生效情况也停止并报告。
+
+生效后确认仅一个 ser2mcp 服务提供 14 个工具，ser2mcp-usage 和 ser2mcp-file-transfer 均来自该包。
+对串口服务只调用 mcp__ser2mcp__uart_available，参数 {"port":"SER2MCP_TEST_UNOPENED"}。
+预期 ok=true 且 result.open=false。不操作真实串口。报告版本、目录、结果和未核实项。
 ```
 
 </details>

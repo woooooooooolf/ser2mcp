@@ -2,7 +2,7 @@
 
 **首选方式是把 [中文 README](../README.md#安装与接入) 或 [English README](../README.en.md#install-and-connect) 中的安装提示词复制给 DSH Agent。** 有两个入口可选，按安装来源选择一段即可。
 
-- **从正式版安装**　由 Agent 获取适合 DSH Host 的正式平台包、核对文件名和 SHA-256，解压到新的固定目录。
+- **从正式版安装**　由 Agent 获取适合 DSH Host 的正式平台包、核对文件名和 SHA-256，解压到新的长期保留目录。
 - **已校验的本地目录**　展开 README 中的“本地目录安装”，填入解压目录的绝对路径。适合预发布测试或离线安装，不需要再次下载。
 
 同一个组合包提供原生 stdio 程序和两份技能。串口和文件路径均属于运行 DSH Host 的机器。安装不包含设备操作授权。
@@ -11,15 +11,27 @@
 
 1. 确认来源可信。旧的 V1.0.2 正式包没有 DSH 入口，本地开发构建可能与旧版同号。不能只看版本号。安装前必须检查 `package.json` 的 `name` 为 `dsh-ser2mcp`，且同目录有 `cordis.patch.yml`、对应平台程序和两份技能。仓库根目录、GitHub 自动生成的源码包、`bin/` 和 ZCode 清单均不适用。
 2. 核对 Host 操作系统、CPU 架构和 `engines.dsh`。清单的 `dsh.bundle.platforms` 只标出操作系统，请另核对平台包的 CPU 架构。本包声明 `^0.3.0-rc.5`，已用 `0.3.0-rc.5` 的桌面组件验证，该范围不包含 `0.4.0-alpha.1`。没有兼容包时停止并说明原因，不自动授予版本豁免或改用其他安装方式。
-3. 检查旧组合包、Settings 或自定义补丁中的同名 `ser2mcp` 服务，以及用户和工作区中的同名技能。发现冲突时先按[迁移和升级](#迁移和升级)处理。不要擅自停用或删除旧配置。若已安装并启用同一目录，可直接[验收](#3-验收与使用)。
+3. 选择 Host 上可长期保留的独立版本目录。避开临时目录、会自动清理的构建目录和不受信任者可写的目录。若指定目录不合适，先停下告知用户，不自行移动文件或修改权限。DSH 可能记录 `link:` 依赖，安装后移动或删除原目录会导致重新加载失败。
 
-Agent 应使用当前 profile 的 `plugin_manager`，将 `action` 设为 `install_bundle`，`target` 设为组合包根目录的绝对路径，`enabled` 设为 `true`。仅申请本次操作需要的批准，不修改整个会话的权限。按返回的 `application` 和可选的 `nextStep` 判断进度。
+### 排查重复安装
+
+- **组合包**　用 `plugin_manager` 的 `list_bundles` 查看当前 profile。若 `nextOffset` 非空，将其作为下一次的 `offset`，直到 `nextOffset` 为 `null`。按 `name` 查找 `dsh-ser2mcp` 并核对旧适配包。
+- **服务**　核对当前 `mcp__ser2mcp__*` 工具来源，以及 Settings、profile 和自定义补丁中的 `ser2mcp` 注册。已停用的同名设置仍可能占用服务名，工具列表为空也不能排除冲突。
+- **技能**　检查用户和工作区中的 `ser2mcp-usage` 和 `ser2mcp-file-transfer`。同名副本可能遮蔽组合包技能。验收时若可以查看提供方，应为 `ser2mcp-skills`。
+
+在组合包清单中，`installed` 表示 profile 是否声明该依赖，`enabled` 表示是否选中。核对 `source` 指向的实际目录、`availability` 和 `error`。仅凭包名或启用状态无法确认加载成功。
+
+从同一目录安装的组合包已生效且无冲突时，直接[验收](#3-验收与使用)。发现冲突或安装前无法确认来源时，停止并说明原因，参考[迁移和升级](#迁移和升级)。不要自行停用、删除旧配置或重复安装。
+
+### 由 Agent 安装
+
+使用当前 profile 的 `plugin_manager`，将 `action` 设为 `install_bundle`，`target` 设为组合包根目录的绝对路径，`enabled` 设为 `true`。仅申请本次操作需要的批准。按返回的 `application` 和可选的 `nextStep` 判断进度。
 
 | `application` | 如何处理 |
 |---|---|
 | `applied` | 已应用，进入[验收](#3-验收与使用) |
-| `restart-required` | 报告“已登记，待重启”，等用户重启后再验收 |
-| `cancelled`、`overridden`、`failed` | 操作已取消、被更高优先级配置覆盖或失败。停止并报告原因，不能宣称安装成功 |
+| `restart-required` | 报告“已登记，待重启”并结束本次操作。用户重启 DSH 后单独使用[验收提示词](#3-验收与使用) |
+| `cancelled`、`overridden`、`failed` | 操作已取消、被更高优先级配置覆盖或失败。停止并报告原因，不宣称安装成功 |
 
 ## 2. 手工安装（备选）
 
@@ -108,7 +120,7 @@ Agent 应使用当前 profile 的 `plugin_manager`，将 `action` 设为 `instal
 1. 在解压结果中找到同时含清单、补丁、原生程序与 `skills/` 的目录。Linux/macOS 还需确认 `ser2mcp` 可执行。
 2. 在 DSH 侧栏打开**插件**，点击**添加插件**。也可点击该按钮旁的箭头，选择**安装第三方插件**。两种入口打开同一安装对话框。
 3. 输入上一步目录的本机绝对路径，例如 `C:\Users\your-name\ser2mcp\ser2mcp-windows-x64-VX.Y.Z`。勿填仓库地址、压缩包、单个程序或上一级目录。确认包名 `dsh-ser2mcp` 和版本，再安装并启用。按提示重启后再验收。
-4. 保留原目录。宿主可能保存 `link:` 依赖，移动或清理目录会使下次加载失败。无需再注册 MCP 服务器或复制用户级技能。
+4. 保留原目录。无需再注册 MCP 服务器或复制用户级技能。
 
 组合包包含两行官方组件。建议在**组合包**层面启停。只关闭服务行时，技能行仍可能保留。
 
@@ -121,7 +133,7 @@ Agent 应使用当前 profile 的 `plugin_manager`，将 `action` 设为 `instal
 
 ## 3. 验收与使用
 
-安装生效后再验证。若刚重启，可以单独复制下面的验收提示词，不必再次安装。
+安装生效后再验证。若提示重启，请先重启 DSH，再将下方提示词复制给 Agent，无需重发安装提示词。
 
 <!-- dsh-verify-only -->
 ```text

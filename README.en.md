@@ -34,27 +34,25 @@ If you already have a ser2mcp bundle, a server named `ser2mcp` or manually insta
 
 <!-- dsh-install-release -->
 ```text
-Install ser2mcp in the current DSH profile.
-First check for an older bundle, a server named ser2mcp and duplicate skills.
-Stop and explain if you find a conflict, cannot verify a requirement or lack access to plugin_manager.
-Request approval only for the current action. Do not remove old settings, overwrite files or bypass compatibility checks.
+Install ser2mcp in this DSH profile.
+Check all list_bundles pages in plugin_manager, mcp__ser2mcp__* tools, server settings (including disabled entries)
+and user and workspace skills. Stop and report conflicts, unknown sources or unavailable checks.
+Request per-action approval. Do not delete, overwrite or bypass checks.
 
-Use only the latest stable platform archive for the DSH host OS and CPU from
-https://github.com/woooooooooolf/ser2mcp/releases and its matching .sha256 file.
-Verify the archive filename and SHA-256 digest. Stop if verification fails or the destination exists.
-Extract to a new, permanent versioned directory.
-Check that package.json names dsh-ser2mcp and matches the release version.
-Verify platform compatibility and check engines.dsh against the installed DSH version.
-Check for cordis.patch.yml, the native executable and both skills under skills/ in the same directory.
-If no compatible package exists or a check fails, stop and report it. Do not build a substitute or register MCP manually.
+Get the latest stable archive for the DSH host OS and CPU and its .sha256 only from
+https://github.com/woooooooooolf/ser2mcp/releases. Stop on filename or SHA-256 mismatch or an existing destination.
+Extract to a new permanent versioned directory. Avoid temporary paths and directories writable by untrusted users. Keep it in place.
+Check package.json for dsh-ser2mcp, the release version, platform and engines.dsh. Verify cordis.patch.yml,
+the executable and both skills. If any check fails or no compatible package exists, stop and report. No substitutes.
 
-Use plugin_manager with action install_bundle, the directory's absolute path as target and enabled set to true.
-Do not separately register MCP or copy skills. Check application and any nextStep.
-If DSH needs a restart, tell me and wait for it. If the change did not take effect for another reason, stop and report it.
-Once active, verify exactly one ser2mcp server with 14 tools.
-Check that both ser2mcp-usage and ser2mcp-file-transfer come from this bundle.
-For the serial service, call only mcp__ser2mcp__uart_available with {"port":"SER2MCP_TEST_UNOPENED"}.
-Expect ok=true and result.open=false. Do not operate real ports. Report the version, path, results and any unverified items.
+Use plugin_manager with action=install_bundle, the absolute directory path as target and enabled=true.
+No separate MCP registration or skill copies. Check application and any nextStep.
+On restart-required, report the pending restart and stop. I’ll verify separately after restarting DSH.
+Stop and report other failures.
+
+Once active, verify one ser2mcp server with 14 tools and bundled skills ser2mcp-usage and ser2mcp-file-transfer.
+Call only mcp__ser2mcp__uart_available with {"port":"SER2MCP_TEST_UNOPENED"} on this server.
+Expect ok=true and result.open=false. Do not operate real ports. Report version, path, results and unverified items.
 ```
 
 <details>
@@ -64,20 +62,24 @@ Replace `<absolute path>` with the absolute path to the directory containing `pa
 
 <!-- dsh-install-local -->
 ```text
-Install ser2mcp in the current DSH profile only from my verified local directory "<absolute path>". Do not download another version.
-First check for an older bundle, a duplicate ser2mcp service or duplicate skills.
-Check that package.json names dsh-ser2mcp, the platform matches and engines.dsh accepts the host version.
-Confirm that the directory contains cordis.patch.yml, the native executable and both skills.
-Stop if there is a conflict, anything is uncertain or plugin_manager is unavailable. Do not overwrite, delete or bypass checks.
-Request approval only for the current action.
-If the bundle from this directory is already active with no conflicts, skip to verification.
-For a new install, use plugin_manager with action install_bundle, the absolute path as target and enabled set to true.
-Do not separately register MCP or copy skills. Check application and any nextStep.
-If DSH needs a restart, tell me and wait for it. If the change did not take effect for another reason, stop and report it.
-Once active, verify exactly one ser2mcp server with 14 tools.
-Check that both ser2mcp-usage and ser2mcp-file-transfer come from this bundle.
-For the serial service, call only mcp__ser2mcp__uart_available with {"port":"SER2MCP_TEST_UNOPENED"}.
-Expect ok=true and result.open=false. Do not operate real ports. Report the version, directory, results and any unverified items.
+Install ser2mcp in this DSH profile only from my verified directory "<absolute path>". No downloads.
+Check all list_bundles pages in plugin_manager, mcp__ser2mcp__* tools, server settings (including disabled entries)
+and user and workspace skills. Stop and report conflicts, unknown sources or unavailable checks.
+Request per-action approval. Do not delete, overwrite or bypass checks.
+
+Stop if the directory is temporary or writable by untrusted users. Keep it in place after installation.
+Verify package.json names dsh-ser2mcp. Check OS and CPU compatibility, engines.dsh,
+cordis.patch.yml, native executable and both skills. Stop and report failed checks.
+If this directory's bundle is active without conflicts, skip to verification.
+
+Use plugin_manager with action=install_bundle, the absolute directory path as target and enabled=true.
+No separate MCP registration or skill copies. Check application and any nextStep.
+On restart-required, report the pending restart and stop. I’ll verify separately after restarting DSH.
+Stop and report other failures.
+
+Once active, verify one ser2mcp server with 14 tools and bundled skills ser2mcp-usage and ser2mcp-file-transfer.
+Call only mcp__ser2mcp__uart_available with {"port":"SER2MCP_TEST_UNOPENED"} on this server.
+Expect ok=true and result.open=false. Do not operate real ports. Report version, path, results and unverified items.
 ```
 
 </details>
