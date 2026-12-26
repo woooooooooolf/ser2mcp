@@ -1,0 +1,18 @@
+# baseUrl 指向已启用此组合包的 profile。通过包导出定位程序和技能，不依赖工作目录。
+- insert:
+    - id: mcp-server-ser2mcp
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: ser2mcp
+        transport: stdio
+        command: !!js process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-ser2mcp/native')
+        args: []
+        toolCallTimeoutMs: 600000
+    - id: ser2mcp-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: ser2mcp-skills
+        includeDefaultRoots: false
+        watch: false
+        customSkillDirs:
+          - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-ser2mcp/package.json')), 'skills')
