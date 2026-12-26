@@ -134,6 +134,8 @@ impl io::Write for FakePort {
     }
 }
 
+impl Driver for FakePort {}
+
 impl SerialPort for FakePort {
     fn name(&self) -> Option<String> {
         Some(self.name.clone())

@@ -240,7 +240,7 @@ pub(super) struct OpenArgs {
     pub stop_bits: StopBits,
     #[serde(default)]
     pub flow_control: FlowControl,
-    /// 驱动超时，实际效果因平台而异。响应等待另用 timeout_ms。
+    /// 驱动超时毫秒数。Windows 写总超时常量取该值，读兜底取该值和 100 的较小者。0 表示立即读且不设写总时限。等待响应另用 timeout_ms。
     #[serde(default)]
     pub read_timeout_ms: DriverTimeout,
     /// 实时环形缓冲容量。另保留至多同等大小的可重读快照。
@@ -287,6 +287,7 @@ pub(super) struct ConfigureArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FlowControl")]
     pub flow_control: Option<FlowControl>,
+    /// 驱动超时毫秒数。Windows 写总超时常量取该值，读兜底取该值和 100 的较小者。0 表示立即读且不设写总时限。等待响应另用 timeout_ms。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "DriverTimeout")]
     pub read_timeout_ms: Option<DriverTimeout>,

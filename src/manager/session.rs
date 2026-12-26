@@ -105,7 +105,7 @@ fn already_open(name: &str) -> IoError {
 impl PortConfigPatch {
     fn apply(
         self,
-        port: &mut dyn SerialPort,
+        port: &mut dyn Driver,
         config: &mut PortConfig,
         control: &RequestControl,
     ) -> Result<(), IoError> {
@@ -150,8 +150,9 @@ impl PortConfigPatch {
         }
         if let Some(v) = self.read_timeout_ms {
             check("read_timeout_ms")?;
-            port.set_timeout(Duration::from_millis(v))
-                .map_err(|e| configure_error("read_timeout_ms", format!("设置读超时失败: {e}")))?;
+            port.set_driver_timeout(v).map_err(|e| {
+                configure_error("read_timeout_ms", format!("设置驱动超时失败: {e}"))
+            })?;
             config.read_timeout_ms = v;
         }
 
@@ -292,6 +293,21 @@ fn prepare_port(
         })?;
 
     check_open(cancel)?;
+    #[cfg(windows)]
+    let native = {
+        let mut native = native;
+        native
+            .set_driver_timeout(config.read_timeout_ms)
+            .map_err(|e| {
+                IoError::new(
+                    ErrorCode::OpenFailed,
+                    ErrorStage::Open,
+                    format!("配置读写超时失败: {e}"),
+                )
+                .with_field("read_timeout_ms")
+            })?;
+        native
+    };
     let reader_native = native.try_clone_native().map_err(|e| {
         IoError::new(
             ErrorCode::OpenFailed,
@@ -304,7 +320,7 @@ fn prepare_port(
     if let Some(Err(error)) = &discard {
         tracing::warn!(port=%port_name,"打开时清除输入缓冲失败: {error}");
     }
-    let port = Arc::new(Mutex::new(Box::new(native) as Box<dyn SerialPort>));
+    let port = Arc::new(Mutex::new(Box::new(native) as Box<dyn Driver>));
     let buffer = RingBuf::new(config.buffer_size);
     let read_error = ReaderStatus::default();
     check_open(cancel)?;

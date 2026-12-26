@@ -34,6 +34,7 @@ const INSTRUCTIONS: &str = r##"ser2mcp：UART 串口 MCP 服务器，原样透�
 - 除 uart_list_ports 和 uart_send_estimate 外，其余工具都需要 port；重复打开前先关闭。
 - uart_list_ports 中相同 USB serial 对应多个 COM 项时，可能是同一芯片暴露的多个串口实例，不能只凭 serial 合并；按端口名与实际功能逐一确认。
 - 打开后检查 input_discarded 和 discard_error。清除旧输入失败时不要让历史提示触发自动回复。
+- read_timeout_ms 配置驱动。Windows 写总超时常量取配置值，读兜底最多 100 ms，0 表示立即读且不设写总时限。等待设备响应另用 timeout_ms。
 - 二进制使用 mode/read_mode="hex"；终端命令和 uart_expect_send.reply 使用 text 时都应显式指定 newline，读取优先用 read_mode="text-escaped"。
 - 有设备协议定义的响应特征时用 uart_expect。matched=true 只证明 pattern 按所选原始字节/忽略 ANSI 语义命中，不代表事务成功；按终端提示符、AT 状态码、事务标识或二进制帧字段选择锚点。
 - 需要命中即回复时用 uart_expect_send；只有无稳定锚点的短响应才用 uart_exchange 的 idle 收尾。uart_exchange 保留并返回历史缓冲，但会先等到本次写入后至少一批新上行数据，才允许 idle/max_bytes 收尾。

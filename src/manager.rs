@@ -26,6 +26,8 @@ pub use crate::ring::{MAX_BUFFER_SIZE, MAX_PATTERN_SIZE};
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 mod delivery;
+mod driver;
+use driver::Driver;
 mod error;
 pub use error::{ErrorCode, ErrorStage, IoError};
 #[cfg(test)]
@@ -47,7 +49,7 @@ use crate::reader::{ReaderStatus, ReaderThread};
 pub(crate) use session::PortConfigPatch;
 use transfer::SendState;
 
-type PortHandle = Arc<Mutex<Box<dyn SerialPort>>>;
+type PortHandle = Arc<Mutex<Box<dyn Driver>>>;
 
 /// 支持的最小波特率。
 pub const MIN_BAUDRATE: u32 = 50;
@@ -271,7 +273,7 @@ pub struct AvailableInfo {
     /// 当前流控（none/software/hardware）。
     #[schemars(extend("enum" = ["none", "software", "hardware", null]))]
     pub flow_control: Option<String>,
-    /// 当前读超时（毫秒）。
+    /// 已配置的驱动超时（毫秒）。Windows 写总超时常量取该值，读兜底最多 100 毫秒。
     #[schemars(range(min = 0, max = MAX_READ_TIMEOUT_MS))]
     pub read_timeout_ms: Option<u64>,
     /// 环形缓冲容量（字节）。
