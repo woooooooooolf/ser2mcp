@@ -83,13 +83,25 @@ fn hex_val(b: u8) -> u8 {
 
 /// 判断字节序列是否为可打印文本（用于 text 模式返回）。
 ///
-/// 接受有效 UTF-8 的非控制字符，以及换行、回车和制表符。
+/// 接受有效 UTF-8，保留换行、回车和制表符。拒绝其他控制字符、
+/// Unicode 双向控制字符及零宽空格、字连接符、BOM。
 pub fn is_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| text.chars().all(is_text_char))
 }
 
 fn is_text_char(ch: char) -> bool {
-    !ch.is_control() || matches!(ch, '\r' | '\n' | '\t')
+    // 仅限制显示层。保留自然语言和 emoji 组合中的 ZWNJ、ZWJ。
+    match ch {
+        '\r' | '\n' | '\t' => true,
+        // Unicode Bidi_Control：方向标记、嵌入、覆盖和隔离。
+        '\u{061C}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}' => false,
+        '\u{200B}' | '\u{2060}' | '\u{FEFF}' => false,
+        _ => !ch.is_control(),
+    }
 }
 
 /// 将字节序列编码为"文本为主、非文本字节转义"的字符串（text-escaped 模式返回）。
@@ -99,7 +111,7 @@ fn is_text_char(ch: char) -> bool {
 /// - 合法 UTF-8 的可打印字符（含空格）原样保留；
 /// - `\r`、`\n`、`\t` 原样保留（维持行结构，日志/终端输出天然可读）；
 /// - 字面反斜杠 `\` 转义为 `\\`（保证转义结果无歧义、可逆）；
-/// - 其余控制字符（如 ESC `0x1B` 的 ANSI 颜色码、`0x00` 等）与非法 UTF-8
+/// - 其余控制字符、上述双向控制及不可见格式字符与非法 UTF-8
 ///   字节转义为 `\xNN`（大写十六进制，如 `\x1B`）。
 ///
 /// 输出始终是合法文本，不会降级为 hex；如需精确原始字节请用 [`encode`]。
@@ -250,6 +262,26 @@ mod tests {
         assert_eq!(encode_escaped(b"a\\b"), "a\\\\b");
         // 反斜杠后跟 hex 样式文本：\\x1B 是字面量而非转义
         assert_eq!(encode_escaped(b"\\x1B"), "\\\\x1B");
+    }
+
+    #[test]
+    fn bidi_controls_and_invisible_separators_escape_the_original_bytes() {
+        for ch in [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200B}', '\u{2060}',
+            '\u{FEFF}',
+        ] {
+            let input = format!("中{ch}A\n");
+            let escaped = encode(ch.to_string().as_bytes()).replace(' ', r"\x");
+            assert!(!is_text(input.as_bytes()), "{ch:?}");
+            assert_eq!(
+                encode_escaped(input.as_bytes()),
+                format!("中\\x{escaped}A\n")
+            );
+        }
+        let ordinary = "中文 العربية עברית می\u{200C}روم 👩\u{200D}💻";
+        assert!(is_text(ordinary.as_bytes()));
+        assert_eq!(encode_escaped(ordinary.as_bytes()), ordinary);
     }
 
     #[test]

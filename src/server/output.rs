@@ -58,7 +58,7 @@ pub(super) struct SentFile {
 #[serde(deny_unknown_fields)]
 struct Page {
     data: String,
-    /// 本页的实际编码。text 遇到无效 UTF-8 或控制字符时返回 hex。
+    /// 本页的实际编码。text 遇到无效 UTF-8、双向控制等不可显示字符时返回 hex。
     mode: ReadMode,
     #[schemars(range(max = manager::MAX_PAGE_BYTES))]
     bytes: usize,

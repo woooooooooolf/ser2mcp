@@ -309,6 +309,65 @@ async fn byte_sized_utf8_pages_fall_back_to_hex_and_can_be_replayed_as_text() {
 }
 
 #[tokio::test]
+async fn bidi_pages_preserve_raw_matching_and_replay_without_visual_reordering() {
+    let server = Ser2Mcp::new();
+    let (_, rx) = attach_with_capacity(&server.manager, Behavior::Normal, 64);
+    // 评审样本以 U+202E 开头。首片在该字符内部截断，匹配则跨过完整原始字节。
+    rx.push(b"\xE2\x80\xAE\x41\n!");
+    let (client, service) = connect(server).await;
+    let first = success(
+        call(
+            &client,
+            "uart_expect",
+            json!({
+                "port":"mock", "pattern":"E2 80 AE 41 0A", "pattern_mode":"hex",
+                "limit_bytes":2, "read_mode":"text-escaped", "timeout_ms":0
+            }),
+        )
+        .await,
+    );
+    assert_eq!(first["matched"], true);
+    assert_eq!(first["data"], r"\xE2\x80");
+    assert_eq!(first["snapshot"]["total_bytes"], 5);
+    let id = first["snapshot"]["id"].as_str().unwrap();
+    for (offset, mode, expected_mode, data) in [
+        (2, "text-escaped", "text-escaped", "\\xAEA\n"),
+        (0, "text", "hex", "E2 80 AE 41 0A"),
+        (0, "text-escaped", "text-escaped", "\\xE2\\x80\\xAEA\n"),
+        (0, "hex", "hex", "E2 80 AE 41 0A"),
+    ] {
+        let page = success(
+            call(
+                &client,
+                "uart_read",
+                json!({
+                    "port":"mock", "snapshot_id":id, "offset":offset, "read_mode":mode
+                }),
+            )
+            .await,
+        );
+        assert_eq!(page["snapshot"]["id"], id);
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["bytes"], 5 - offset);
+        assert_eq!(page["mode"], expected_mode);
+        assert_eq!(page["data"], data);
+    }
+    let tail = success(
+        call(
+            &client,
+            "uart_read",
+            json!({
+                "port":"mock", "timeout_ms":0, "read_mode":"text"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(tail["data"], "!");
+    client.cancel().await.unwrap();
+    service.await.unwrap();
+}
+
+#[tokio::test]
 async fn unicode_pattern_preview_truncates_only_at_char_boundary() {
     let server = Ser2Mcp::new();
     let pattern = "雪".repeat(90);
