@@ -22,7 +22,69 @@ ser2mcp 是一个本地 UART 串口 MCP 服务器，把串口枚举、配置、�
 
 ## 安装与接入
 
-预编译包面向 Windows x64、Linux x64 和 macOS ARM64。可从 [Releases](https://github.com/woooooooooolf/ser2mcp/releases) 下载对应平台的预编译包，也可以使用 Rust 1.88 或更高版本从源码构建：
+### DeepSeek Harness（DSH）目录安装
+
+#### 复制给 DSH Agent 安装（首选）
+
+从正式版安装时，复制下面的提示词。**V1.0.2 正式包没有 DSH 入口**。试用已校验的本地构建时，展开下方的“本地目录安装”，只复制其中的提示词。
+
+已有旧适配包、同名服务或手动安装的技能时，先看[迁移和升级](docs/DSH_INTEGRATION.md#迁移和升级)。仅需验收时，使用[单独的验收提示词](docs/DSH_INTEGRATION.md#3-验收与使用)。
+
+<!-- dsh-install-release -->
+```text
+请在当前 DSH profile 中安装 ser2mcp。
+先检查旧组合包、同名 ser2mcp 服务和同名技能。若有冲突、无法核实或缺少 plugin_manager，停止并说明原因。
+需要授权时只请求本次操作的批准，不删除旧配置、不覆盖文件、不绕过兼容性检查。
+
+仅从 https://github.com/woooooooooolf/ser2mcp/releases 选择与 DSH Host 系统和 CPU 匹配的最新正式平台包。
+用同一发布的同名 .sha256 文件核对压缩包文件名和 SHA-256 摘要。校验失败或目标目录已存在时停止，否则解压到新的固定版本目录。
+确认 package.json 的 name 为 dsh-ser2mcp，版本与发布一致，平台和 engines.dsh 兼容，
+且同一目录含 cordis.patch.yml、原生程序和 skills/ 下的两份技能。
+无兼容包或任一检查失败就停止并报告，不自行制作插件、不改用手动注册。
+
+使用 plugin_manager，action 设为 install_bundle，target 为上述目录的绝对路径，enabled 为 true。
+不要另注册 MCP 或复制技能。检查 application 和可选的 nextStep。
+若需重启，先告知我，等重启后再验收。其他未生效情况请停止并报告。
+生效后确认只有一个 ser2mcp 服务，提供 14 个工具，且 ser2mcp-usage 和 ser2mcp-file-transfer 均来自该包。
+验收串口服务时只调用 mcp__ser2mcp__uart_available，参数为 {"port":"SER2MCP_TEST_UNOPENED"}。
+预期 ok=true 且 result.open=false。不操作真实串口。报告版本、目录、验收结果和未核实项。
+```
+
+<details>
+<summary>本地目录安装（已校验并解压到固定目录）</summary>
+
+将 `<绝对路径>` 换成包含 `package.json` 和 `cordis.patch.yml` 的目录绝对路径。
+
+<!-- dsh-install-local -->
+```text
+请在当前 DSH profile 中仅从我已校验的本地目录「<绝对路径>」安装 ser2mcp，不下载其他版本。
+先排查旧组合包、同名服务和技能，再核对 package.json 的 name 为 dsh-ser2mcp，平台和 engines.dsh 兼容，
+且该目录含 cordis.patch.yml、原生程序和两份技能。
+有冲突、无法核实或缺少 plugin_manager 时停止并报告，不覆盖、不删除、不绕过检查。
+需要授权时只请求本次操作的批准。若该目录的组合包已启用且无冲突，直接验收。
+首次安装使用 plugin_manager，action 设为 install_bundle，target 为该目录的绝对路径，enabled 为 true。
+不要另注册 MCP 或复制技能。检查 application 和可选的 nextStep。
+若需重启，先告知我，等重启后再验收。其他未生效情况请停止并报告。
+生效后确认只有一个 ser2mcp 服务，提供 14 个工具，且 ser2mcp-usage 和 ser2mcp-file-transfer 均来自该包。
+验收串口服务时只用 mcp__ser2mcp__uart_available 查询 {"port":"SER2MCP_TEST_UNOPENED"}，
+确认 ok=true 且 result.open=false。不操作真实串口。报告版本、目录、验收结果和未核实项。
+```
+
+</details>
+
+#### 手工安装（备选）
+
+1. 按 [DSH 接入指南](docs/DSH_INTEGRATION.md) 检查冲突、校验并解压。保留同时含 `package.json`、`cordis.patch.yml`、原生程序和 `skills/` 的目录。
+2. 在 DSH 侧栏打开**插件**，点击**添加插件**，也可从旁边的箭头选择**安装第三方插件**。输入上一步目录的绝对路径，确认 `dsh-ser2mcp` 并启用整个组合包。
+3. 启用后按指南[验证安装](docs/DSH_INTEGRATION.md#3-验收与使用)。若提示需要重启，先重启再验收。不要移动解压目录、重复注册服务或另装技能。
+
+### 通用 stdio 接入
+
+预编译包面向 Windows x64、Linux x64 和 macOS ARM64。可从 [Releases](https://github.com/woooooooooolf/ser2mcp/releases) 下载对应平台的程序。若已通过 DSH 组合包启用同名服务，跳过此节。
+
+**从源码构建（可选）**
+
+需要 Rust 1.88 或更高版本。下列命令生成独立的 stdio 程序。构建可供 DSH 安装的目录包请按源码仓库中 `CONTRIBUTING.md` 的“DSH 目录安装验收”操作。
 
 ```bash
 git clone https://github.com/woooooooooolf/ser2mcp.git
@@ -49,12 +111,6 @@ target/release/ser2mcp --list-ports
 ```
 
 Windows 路径示例：`"command": "C:\\tools\\ser2mcp.exe"`。日志写入 stderr，可用 `RUST_LOG` 调整级别，默认 `info`。
-
-### DeepSeek Harness（DSH）目录安装
-
-1. 从 [Releases](https://github.com/woooooooooolf/ser2mcp/releases) 选择匹配系统和架构的平台包，核对同名 `.sha256`，解压到固定的版本目录。选择包含 `package.json`、`cordis.patch.yml`、原生程序和 `skills/` 的那一层。旧版 V1.0.2 包和仓库根目录没有该入口。
-2. 在 **插件 → 添加插件 → 安装第三方插件** 中输入该目录的绝对路径，确认包名 `dsh-ser2mcp` 并启用。保留解压目录，按提示重启。组合包会注册一个本地 stdio 服务和两份技能，无需另装 MCP 服务器或复制技能。
-3. 通过 `mcp__ser2mcp__uart_list_ports` 检查 `result.ports`。空数组也表示调用成功。已有同名服务或用户级技能时，先按 [DSH 安装、迁移与卸载指南](docs/DSH_INTEGRATION.md) 处理冲突。
 
 ### ZCode 插件市场安装
 
@@ -176,7 +232,9 @@ DSH 组合包和 ZCode 插件均会加载这两份 SKILL。Claude Code、Codex �
 
 Rust 调用方通过 `manager.request(port, cancel)?` 取得一次性的 `PortRequest`，再调用其读写、匹配、配置或发送方法。用 `page_size(PageSize::try_from(n)?)` 设置页大小，用 `read_snapshot(id, offset)` 重读。无需取消时可传 `Default::default()`。示例见 [loopback](https://github.com/woooooooooolf/ser2mcp/blob/main/examples/loopback.rs)。
 
-## 辅助客户端与条件执行
+## 辅助客户端与条件执行（仅源码仓库）
+
+平台压缩包不含 `scripts/mcp_cli.py`。以下命令在对应版本的源码仓库根目录运行。
 
 `scripts/mcp_cli.py` 按列表顺序逐一执行动作。要让多个端口并行，请使用支持并发请求的 MCP 客户端。辅助脚本的接收动作可以设置 `"follow_pages": true`，例如 `{"tool":"uart_read","follow_pages":true,"args":{"port":"COM3","limit_bytes":4096}}`。默认只打印一页。开启后在同一进程内按偏移读至这次快照末尾，每页一行 JSON，续页标为 `uart_read`。不会追读下一批实时数据。每页单独计时，工具失败或分页异常会中止后续动作。脚本会预检 `Ser2McpResponseV1`、必填错误字段和 `args` 数字的整数精度，具体参数范围由服务在每次调用时校验。
 
@@ -194,7 +252,9 @@ Rust 调用方通过 `manager.request(port, cancel)?` 取得一次性的 `PortRe
 ]
 ```
 
-## 验证与开发
+## 验证与开发（仅源码仓库）
+
+以下 Cargo 命令、示例与测试需要源码仓库中的 `Cargo.toml`、`examples/` 和测试文件。
 
 ```bash
 cargo fmt --all --check

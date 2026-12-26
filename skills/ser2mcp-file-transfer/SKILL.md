@@ -15,7 +15,7 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 `isError=true`、`structuredContent.ok=false` 时读取 `structuredContent.error` 的 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks`、`snapshot` 和 `device_error`。协议错误、超时或取消也可能没有工具结果。收到错误时先核对设备，不自动重发。
 
-V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredContent`，不接受 `expected_raw_bytes`，也没有接收分页。使用旧程序时请使用配套发布包的 SKILL，确保源文件稳定，避免在文件准备期间关闭重开。不要仅凭版本号判断能力。
+V1.0.2 正式发布的预编译程序没有该输出契约，业务字段直接在 `structuredContent`，不接受 `expected_raw_bytes`，也没有接收分页。使用旧程序时请使用配套发布包的 SKILL，确保源文件稳定，避免在文件准备期间关闭重开。不要仅凭版本号判断能力。
 
 当 `tools/list` 中 `uart_read` 有 `limit_bytes` 时，两个 expect 的匹配前缀也会分页。请同时遵循以下规则。
 
@@ -23,9 +23,11 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 - `reason="device_error"` 表示传输过程中读线程异常退出。若准备时设备已断开，检查 `error.code="device_disconnected"`。文件发送在分片间等待也会被唤醒，已提交的写入不能撤回。核对 `sent_bytes`、`chunks`、`device_error` 和 `uart_available.send`。先排空需要保留的快照和断线尾部，待 `uart_available` 同时显示 `draining=false` 和 `pending=false` 后，再关闭并检查设备。
 - 文件发送不会消费串口上行。`uart_clear` 会使已保留的接收快照失效并丢弃活动缓冲，不能用来复位板端接收器。
 
+**DSH 安装验收无需打开串口。** 确认只有一个 `ser2mcp` 服务，提供 14 个工具，两份技能均来自当前组合包。对串口服务只调用 `mcp__ser2mcp__uart_available`，参数为 `{"port":"SER2MCP_TEST_UNOPENED"}`。预期 `ok=true` 且 `result.open=false`。不要操作真实串口、访问待传文件或发送接收命令。未显示的清单项标为未核实。仅验收安装时，到此停止，不执行下方设备示例。
+
 ## 5 步最小流程
 
-本例用于受控的 Linux 串口环境。先确认对端具备所需命令，且接收器异常退出时后续字节不会进入交互式 Shell。未满足时请改用失败后仍独占输入的专用接收器。设备自有协议的收尾、重试和校验按设备定义执行。
+仅在用户已授权将指定文件发往指定设备、确认端口与协议后使用。本例用于受控的 Linux 串口环境。先确认对端具备所需命令，且接收器异常退出时后续字节不会进入交互式 Shell。未满足时请改用失败后仍独占输入的专用接收器。设备自有协议的收尾、重试和校验按设备定义执行。
 
 1. `uart_send_estimate {path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, baudrate: 115200}`。记下原始 `file_size` 与线上 `est_sent_bytes`。
 2. 将下文的接收命令按实际长度和时限填好，作为 `uart_expect` 的 `data`。使用 `mode="text"`、`newline="lf"`、`pattern="SER2MCP_RX_READY"`、`pattern_mode="text"`、`match_scope="new"`。等待 `matched=true`、`overflow_delta=0`、`read_error=null`，核实就绪标记并取完快照余页。
@@ -122,7 +124,7 @@ Windows 的 `read_timeout_ms` 同时设置驱动写总超时常量和不超过 1
 
 - `reason="completed"` 表示已完成全部刷新和源文件结尾检查，仍需对端对账。末次写入或刷新期间的时限到达、迟到的取消不会推翻已完成的发送。`uart_send_cancel.cancelled=true` 只确认发出过请求，最终记录查 `uart_available.send`。
 - `reason="duration_limit"`：调用方显式设置的 `max_duration_ms` 到达，发送在检查点停止。检查 `sent_bytes` 和对端残留；不要把部分 base64 数据当成可直接续接的完整编码流。
-- 使用 `scripts/mcp_cli.py` 时，文件动作默认要求 `reason="completed"`。如需核对写入量，可在动作顶层加 `require`，例如原始 5 字节文件指定 `"require":{"sent_bytes":5,"device_error":null,"overflow_delta":0}`。未满足时脚本停止，查看 `error.result` 中的进度。该条件只控制后续动作，不能撤回当前发送，也不能替代对端对账。
+- 使用源码仓库中的 `scripts/mcp_cli.py` 时，文件动作默认要求 `reason="completed"`。如需核对写入量，可在动作顶层加 `require`，例如原始 5 字节文件指定 `"require":{"sent_bytes":5,"device_error":null,"overflow_delta":0}`。未满足时脚本停止，查看 `error.result` 中的进度。该条件只控制后续动作，不能撤回当前发送，也不能替代对端对账。
 - `reason="cancelled"`：由 `uart_send_cancel`、目标端口的 `uart_close`，或宿主实际发送的客户端取消通知中止。MCP 请求被取消时，宿主可能收不到该调用的结果，可在连接仍在时查 `uart_available.send`。停止等待、结束 Agent 任务或客户端超时本身不保证服务器收到取消。检查对端残留并清理后再决定是否重发。
 - `reason="device_error"`：读线程检测到致命错误，如设备断开。即使写调用曾成功，也不要认为设备收到数据；查看 `device_error` 并停止对账假设。
 - 驱动写入或刷新失败时保留 `write_failed` 或 `flush_failed`。若此时也已观察到断线，`error.device_error` 会同时提供诊断。文件读取或驱动故障的 `send.last_reason` 为 `error`。核对 `error.written`、`error.chunks` 和对端残留，不自动重发。

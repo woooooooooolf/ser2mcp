@@ -18,11 +18,13 @@ DSH 可能只呈现文本。成功时解析其中的 JSON，按 `ok` 和 `result
 3. `ok=false` 对应 `isError=true`。读取 `error.code`、`error.stage`、`error.message`、`error.field`、`error.written`、`error.consumed_bytes`、`error.chunks`、`error.snapshot` 和 `error.device_error`。按代码判断原因，不依赖文案。不要把失败或没有回执当作可安全重发。
 4. 参数使用声明的原生类型和小写枚举，未用字段直接省略。未知字段、类型错误和显式 `null` 返回 `code="invalid_argument"`、`stage="validate"`。按 `field` 修正单个字段，组合错误时它可能为 null。
 
-V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `structuredContent`，没有分页或文件长度保护。旧程序请使用对应发布包的 SKILL，省略工具未声明的参数，提前过滤大输出，取消后先核对是否已经写入。不要仅凭开发构建的版本号推断能力。
+V1.0.2 正式发布的预编译程序没有上述契约标识，业务字段直接位于 `structuredContent`，没有分页或文件长度保护。旧程序请使用对应发布包的 SKILL，省略工具未声明的参数，提前过滤大输出，取消后先核对是否已经写入。不要仅凭开发构建的版本号推断能力。
+
+**DSH 安装验收无需打开串口。** 确认只有一个 `ser2mcp` 服务，提供 14 个工具，两份技能均来自当前组合包。对串口服务只调用 `mcp__ser2mcp__uart_available`，参数为 `{"port":"SER2MCP_TEST_UNOPENED"}`。预期 `ok=true` 且 `result.open=false`。不要打开、清空、读写或关闭真实串口。未显示的清单项标为未核实。仅验收安装时，到此停止，不执行下方设备示例。
 
 ## 5 步最小流程
 
-以下 Linux Shell 示例可直接作为起点；把 `COM3`、波特率、命令、行尾和完成 pattern 换成目标设备的实际协议：
+仅在用户已授权实际串口交互、确认目标端口及设备协议后使用。以下为 Linux Shell 示例，请按目标设备替换 `COM3`、波特率、命令、行尾和完成 pattern。
 
 1. `uart_list_ports {}`，按端口名和用途选择目标，不只按 USB serial 合并。
 2. `uart_open {port: "COM3", baudrate: 115200}`。检查 `open`、`read_error` 和 `input_discarded`。
@@ -32,7 +34,7 @@ V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `struc
 
 ## 必须遵守
 
-- 按 `uart_list_ports → uart_open → 交互 → uart_close` 操作；重复打开同一端口前先关闭。
+- 实际收发时按 `uart_list_ports → uart_open → 交互 → uart_close` 操作。重复打开同一端口前先关闭。
 - `uart_list_ports` 中相同 USB serial 对应多个 COM 项时，可能是同一芯片暴露的多个串口实例；保留每个端口名并按实际功能逐一确认。
 - 除 `uart_list_ports` 和 `uart_send_estimate` 外，调用时都传 `port`。
 - 对同一设备一次只发送一条命令，用设备协议定义的响应特征判断完成；不要用 sleep 盲等。

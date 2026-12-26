@@ -1,10 +1,31 @@
 # 将 ser2mcp 安装到 DeepSeek Harness
 
-**安装入口是解压后的平台目录。** 该目录同时包含 DSH 组合包、原生 stdio 程序和两份技能。DSH 负责启停服务和加载技能。串口和文件路径均属于启动服务的 Host 机器。
+**首选方式是把 [中文 README](../README.md#安装与接入) 或 [English README](../README.en.md#install-and-connect) 中的安装提示词复制给 DSH Agent。** 有两个入口可选，按安装来源选择一段即可。
 
-适用于带有 `package.json` 和 `cordis.patch.yml` 的平台包。V1.0.2 的旧发布包没有这个入口。旧版用户先看[迁移和升级](#迁移和升级)。仓库根目录、GitHub 自动生成的源码压缩包、单独的 `bin/` 和 ZCode 清单都不能作为这个目录安装。
+- **从正式版安装**　由 Agent 获取适合 DSH Host 的正式平台包、核对文件名和 SHA-256，解压到新的固定目录。
+- **已校验的本地目录**　展开 README 中的“本地目录安装”，填入解压目录的绝对路径。适合预发布测试或离线安装，不需要再次下载。
 
-## 1. 选择平台，验证文件
+同一个组合包提供原生 stdio 程序和两份技能。串口和文件路径均属于运行 DSH Host 的机器。安装不包含设备操作授权。
+
+## 1. 安装前检查
+
+1. 确认来源可信。旧的 V1.0.2 正式包没有 DSH 入口，本地开发构建可能与旧版同号。不能只看版本号。安装前必须检查 `package.json` 的 `name` 为 `dsh-ser2mcp`，且同目录有 `cordis.patch.yml`、对应平台程序和两份技能。仓库根目录、GitHub 自动生成的源码包、`bin/` 和 ZCode 清单均不适用。
+2. 核对 Host 操作系统、CPU 架构和 `engines.dsh`。清单的 `dsh.bundle.platforms` 只标出操作系统，请另核对平台包的 CPU 架构。本包声明 `^0.3.0-rc.5`，已用 `0.3.0-rc.5` 的桌面组件验证，该范围不包含 `0.4.0-alpha.1`。没有兼容包时停止并说明原因，不自动授予版本豁免或改用其他安装方式。
+3. 检查旧组合包、Settings 或自定义补丁中的同名 `ser2mcp` 服务，以及用户和工作区中的同名技能。发现冲突时先按[迁移和升级](#迁移和升级)处理。不要擅自停用或删除旧配置。若已安装并启用同一目录，可直接[验收](#3-验收与使用)。
+
+Agent 应使用当前 profile 的 `plugin_manager`，将 `action` 设为 `install_bundle`，`target` 设为组合包根目录的绝对路径，`enabled` 设为 `true`。仅申请本次操作需要的批准，不修改整个会话的权限。按返回的 `application` 和可选的 `nextStep` 判断进度。
+
+| `application` | 如何处理 |
+|---|---|
+| `applied` | 已应用，进入[验收](#3-验收与使用) |
+| `restart-required` | 报告“已登记，待重启”，等用户重启后再验收 |
+| `cancelled`、`overridden`、`failed` | 操作已取消、被更高优先级配置覆盖或失败。停止并报告原因，不能宣称安装成功 |
+
+## 2. 手工安装（备选）
+
+没有 `plugin_manager` 的会话，或希望自行操作的用户，可按下列步骤手工安装。已有经过校验的解压目录时，直接[安装并启用整个组合包](#安装并启用整个组合包)。
+
+### 选择平台并校验文件
 
 从 [Releases](https://github.com/woooooooooolf/ser2mcp/releases) 下载对应 Host 的压缩包和同名 `.sha256`。下面的 `X.Y.Z` 代表实际发布版本。
 
@@ -14,42 +35,80 @@
 | Linux x64 | `ser2mcp-linux-x64-VX.Y.Z.tar.gz` | `./ser2mcp` |
 | macOS ARM64 | `ser2mcp-macos-arm64-VX.Y.Z.tar.gz` | `./ser2mcp` |
 
-DSH 清单声明 `engines.dsh = ^0.3.0-rc.5`，以 `0.3.0-rc.5` 的桌面组件为验证基线。该范围不包含 `0.4.0-alpha.1`。如宿主提示版本不兼容，可改用[手动 stdio 接入](#手动-stdio-接入)。平台字段约束操作系统，下载时还需核对 CPU 架构。
+从可信的同一发布获取两个文件。下列命令直接计算所选压缩包的摘要，将摘要、两个空格和文件名组成的整行与校验文件比对，避免校验另一个文件后解压目标包。命令在下载目录运行，请把 `X.Y.Z` 换成实际版本。校验失败或目标版本目录已存在时，停止并检查，不要覆盖解压。
 
-Windows 在下载目录中使用 PowerShell 校验并解压。将文件名换成实际名称，保留独立的版本目录。
+**Windows x64（PowerShell）**
 
 ```powershell
-$archive = 'ser2mcp-windows-x64-VX.Y.Z.zip'
-$expected = (Get-Content -Raw -LiteralPath "$archive.sha256").Trim() -split '\s+', 2
-if ($expected.Count -ne 2 -or $expected[1] -ne $archive -or
-    $expected[0] -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash) {
-    throw '文件名或 SHA-256 不匹配'
+& {
+  $ErrorActionPreference = 'Stop'
+  $archive = 'ser2mcp-windows-x64-VX.Y.Z.zip'
+  $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+  $expected = (Get-Content -Raw -LiteralPath "$archive.sha256").TrimEnd([char[]]"`r`n")
+  if ($expected -cne "$hash  $archive") { throw '文件名或 SHA-256 不匹配' }
+
+  $dest = Join-Path $HOME 'ser2mcp'
+  $folder = Join-Path $dest ([IO.Path]::GetFileNameWithoutExtension($archive))
+  if (Test-Path -LiteralPath $folder) { throw '目标版本目录已存在，请先检查旧安装' }
+  Expand-Archive -LiteralPath $archive -DestinationPath $dest
+  (Get-Item -LiteralPath $folder).FullName
 }
-Expand-Archive -LiteralPath $archive -DestinationPath "$HOME\ser2mcp"
 ```
 
-在两个文件所在目录执行对应平台的命令。Linux x64 使用 `sha256sum`。
+**Linux x64（Bash）**
 
 ```bash
-archive=ser2mcp-linux-x64-VX.Y.Z.tar.gz
-sha256sum -c "$archive.sha256" && mkdir -p "$HOME/ser2mcp" && tar -xzf "$archive" -C "$HOME/ser2mcp"
+(
+  set -eu
+  archive=ser2mcp-linux-x64-VX.Y.Z.tar.gz
+  actual=$(sha256sum "$archive")
+  expected=$(cat "$archive.sha256")
+  if [ "$actual" != "$expected" ]; then
+    echo '文件名或 SHA-256 不匹配' >&2
+    exit 1
+  fi
+  dest="$HOME/ser2mcp"
+  if [ -e "$dest/${archive%.tar.gz}" ] || [ -L "$dest/${archive%.tar.gz}" ]; then
+    echo '目标版本目录已存在，请先检查旧安装' >&2
+    exit 1
+  fi
+  mkdir -p "$dest"
+  tar -xzf "$archive" -C "$dest"
+  printf '%s\n' "$dest/${archive%.tar.gz}"
+)
 ```
 
-macOS ARM64 使用 `shasum`。
+**macOS ARM64（Bash 或 Zsh）**
 
 ```bash
-archive=ser2mcp-macos-arm64-VX.Y.Z.tar.gz
-shasum -a 256 -c "$archive.sha256" && mkdir -p "$HOME/ser2mcp" && tar -xzf "$archive" -C "$HOME/ser2mcp"
+(
+  set -eu
+  archive=ser2mcp-macos-arm64-VX.Y.Z.tar.gz
+  actual=$(shasum -a 256 "$archive")
+  expected=$(cat "$archive.sha256")
+  if [ "$actual" != "$expected" ]; then
+    echo '文件名或 SHA-256 不匹配' >&2
+    exit 1
+  fi
+  dest="$HOME/ser2mcp"
+  if [ -e "$dest/${archive%.tar.gz}" ] || [ -L "$dest/${archive%.tar.gz}" ]; then
+    echo '目标版本目录已存在，请先检查旧安装' >&2
+    exit 1
+  fi
+  mkdir -p "$dest"
+  tar -xzf "$archive" -C "$dest"
+  printf '%s\n' "$dest/${archive%.tar.gz}"
+)
 ```
 
-确认校验和解压均成功。只安装可信包，`cordis.patch.yml` 中的 `!!js` 路径表达式会由宿主求值。风险与文件访问边界见[安全说明](../SECURITY.md)。
+确认命令成功后，核对输出的目录和清单。只安装可信包，`cordis.patch.yml` 中的 `!!js` 路径表达式会由宿主求值。风险与文件访问边界见[安全说明](../SECURITY.md)。
 
-## 2. 安装并启用整个组合包
+### 安装并启用整个组合包
 
-1. 在解压结果中找到同时包含 `package.json`、`cordis.patch.yml`、程序和 `skills/` 的目录。Linux/macOS 还需确认 `ser2mcp` 可执行。
-2. 在 DSH 的**插件 → 添加插件 → 安装第三方插件**中填入该目录的本机绝对路径。例如 `C:\Users\your-name\ser2mcp\ser2mcp-windows-x64-VX.Y.Z`。使用实际路径，勿填 ZIP、下载网址、单个程序或上一级目录。
-3. 核对识别到的包名 `dsh-ser2mcp` 和版本，再安装并启用。若宿主提示需要重启，请重启 DSH。
-4. 保留原目录。按目录安装时宿主可能保存 `link:` 依赖，移动或清理目录会使下次加载失败。无需再注册 MCP 服务器或复制用户级技能。
+1. 在解压结果中找到同时含清单、补丁、原生程序与 `skills/` 的目录。Linux/macOS 还需确认 `ser2mcp` 可执行。
+2. 在 DSH 侧栏打开**插件**，点击**添加插件**。也可点击该按钮旁的箭头，选择**安装第三方插件**。两种入口打开同一安装对话框。
+3. 输入上一步目录的本机绝对路径，例如 `C:\Users\your-name\ser2mcp\ser2mcp-windows-x64-VX.Y.Z`。勿填仓库地址、压缩包、单个程序或上一级目录。确认包名 `dsh-ser2mcp` 和版本，再安装并启用。按提示重启后再验收。
+4. 保留原目录。宿主可能保存 `link:` 依赖，移动或清理目录会使下次加载失败。无需再注册 MCP 服务器或复制用户级技能。
 
 组合包包含两行官方组件。建议在**组合包**层面启停。只关闭服务行时，技能行仍可能保留。
 
@@ -62,9 +121,19 @@ shasum -a 256 -c "$archive.sha256" && mkdir -p "$HOME/ser2mcp" && tar -xzf "$arc
 
 ## 3. 验收与使用
 
-- 在 DSH 确认只有一个 `ser2mcp` 服务，连接后可用 14 个工具和 `ser2mcp-usage`、`ser2mcp-file-transfer` 两份技能。DSH 原生工具名形如 `mcp__ser2mcp__uart_available`，实际调用以宿主提供的名称为准。
-- 无需硬件即可尝试 `mcp__ser2mcp__uart_available`，给出未打开的端口名，例如 `{"port":"SER2MCP_TEST_UNOPENED"}`。它不会打开设备，正常返回 `ok=true` 和 `result.open=false`。也可用 `mcp__ser2mcp__uart_list_ports` 枚举，`result.ports` 为空数组仍然成功。
-- 若能看到 `tools/list`，检查 `outputSchema.title=Ser2McpResponseV1`，错误对象的 `device_error` 应必填且可空。DSH 可能只呈现文本，按其中的 JSON 读取 `ok` 和 `result`。遇到 `MCP_TOOL_ERROR`，若错误消息中有 JSON，核对 `error.code`、`stage`、`written` 和 `device_error`。没有完整回执时不要自动重发。[MCP 接口契约](MCP_CONTRACT.md)
+安装生效后再验证。若刚重启，可以单独复制下面的验收提示词，不必再次安装。
+
+<!-- dsh-verify-only -->
+```text
+请只验证当前 DSH 的 ser2mcp 接入，不安装或更改任何配置。
+确认只有一个 ser2mcp 服务，提供 14 个工具，且 ser2mcp-usage 和 ser2mcp-file-transfer 均来自当前组合包。
+对串口服务只调用 mcp__ser2mcp__uart_available，参数为 {"port":"SER2MCP_TEST_UNOPENED"}。
+预期 ok=true 且 result.open=false。不要操作真实串口，无法核实的项目请明确列出。
+```
+
+- `uart_available` 查询未打开的测试端口时不会打开设备。`result.open=false` 是本次验收的预期值。查询成功只证明服务可用，仍需核对工具与技能来源。若宿主未展示完整清单，请标注未核实的部分。
+- DSH 原生工具名形如 `mcp__ser2mcp__uart_available`，实际调用以宿主清单为准。另有设备枚举需求时，可使用 `mcp__ser2mcp__uart_list_ports`，`result.ports` 为空数组也表示枚举成功。
+- 若能看到 `tools/list`，检查 `outputSchema.title=Ser2McpResponseV1`，错误对象的 `device_error` 应必填且可空。DSH 可能只呈现文本，按其中的 JSON 读取 `ok` 和 `result`。遇到 `MCP_TOOL_ERROR`，若错误消息中有 JSON，核对 `error.code`、`error.stage`、`error.written` 和 `error.device_error`。没有完整回执时不要自动重发。[MCP 接口契约](MCP_CONTRACT.md)
 - 600000 毫秒是 DSH 客户端的单次调用预算。排队、打开文件、驱动调用和结果传输均会耗时。长文件先用 `mcp__ser2mcp__uart_send_estimate` 估算并保留余量，按需要设置 `max_duration_ms`。客户端等待超时无法证明写入已经停止。宿主传入 JSON 数值前可能发生舍入，超出 JavaScript 安全整数范围的值应使用能保持精度的客户端。
 
 ## 迁移和升级
@@ -78,7 +147,7 @@ shasum -a 256 -c "$archive.sha256" && mkdir -p "$HOME/ser2mcp" && tar -xzf "$arc
 
 ## 手动 stdio 接入
 
-仍可遵照[通用客户端示例](../README.md)将 `ser2mcp` 注册为 stdio 服务。将命令设为本平台程序的绝对路径，参数留空。`--list-ports` 只用于命令行枚举，不能传给常驻服务。若需手动安装技能，使用与程序同版本的整个技能目录。该方式与组合包二选一。
+若明确选择手动配置，可遵照[通用客户端示例](../README.md#通用-stdio-接入)将 `ser2mcp` 注册为 stdio 服务。将命令设为本平台程序的绝对路径，参数留空。`--list-ports` 只用于命令行枚举，不能传给常驻服务。若需手动安装技能，使用与程序同版本的整个技能目录。该方式与组合包二选一。
 
 ## 排查
 
