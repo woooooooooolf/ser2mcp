@@ -314,3 +314,67 @@ async fn file_write_fault_keeps_driver_and_reader_diagnostics_in_both_results() 
     client.cancel().await.unwrap();
     service.await.unwrap();
 }
+
+#[tokio::test]
+async fn cancelled_slow_file_open_keeps_its_slot_without_blocking_serial_io() {
+    let server = Ser2Mcp::new();
+    let (sent, _) = attach(&server.manager, Behavior::Normal);
+    let other_slots = server
+        .file_opens
+        .clone()
+        .acquire_many_owned((MAX_FILE_OPENS - 1) as u32)
+        .await
+        .unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let owner = server.clone();
+    let slow = tokio::spawn(async move {
+        owner
+            .file_task(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    slow.abort();
+    assert!(slow.await.unwrap_err().is_cancelled());
+    assert_eq!(server.file_opens.available_permits(), 0);
+
+    let cancelled = CancellationToken::new();
+    let mut queued = Box::pin(server.send_from_file(file_args(), cancelled.clone(), |_| {
+        panic!("取消的排队文件不应触碰磁盘")
+    }));
+    tokio::select! { biased;
+        _ = &mut queued => panic!("已耗尽文件准备名额"),
+        _ = std::future::ready(()) => {}
+    }
+    cancelled.cancel();
+    assert_eq!(queued.await.unwrap_err().code, ErrorCode::Cancelled);
+    assert!(!server.manager.available("mock").send.active);
+    server
+        .manager
+        .request("mock", Default::default())
+        .unwrap()
+        .write(b"OK")
+        .await
+        .unwrap();
+    assert_eq!(*sent.lock().unwrap(), b"OK");
+
+    let mut next = Box::pin(server.file_task(|| Ok(17)));
+    tokio::select! {biased; _ = &mut next => panic!("旧的文件打开仍在执行"), _=std::future::ready(())=>{} }
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), next)
+            .await
+            .unwrap()
+            .unwrap(),
+        17
+    );
+    drop(other_slots);
+    assert_eq!(server.file_opens.available_permits(), MAX_FILE_OPENS);
+}

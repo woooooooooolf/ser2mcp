@@ -65,9 +65,22 @@ const INSTRUCTIONS: &str = r##"ser2mcp：UART 串口 MCP 服务器，原样透�
 详细决策与故障处理见 ser2mcp-usage SKILL；文件/固件传输见 ser2mcp-file-transfer SKILL。"##;
 
 /// UART 工具共享的服务实例。路由与 Schema 只构建一次，设备状态仅属于当前实例。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Ser2Mcp {
     manager: Arc<SerialManager>,
+    file_opens: Arc<tokio::sync::Semaphore>,
+}
+
+// 限制的是可能滞留在网络盘系统调用内的准备任务，串口收发和传输循环不占用这些名额。
+const MAX_FILE_OPENS: usize = 8;
+
+impl Default for Ser2Mcp {
+    fn default() -> Self {
+        Self {
+            manager: Arc::new(SerialManager::new()),
+            file_opens: Arc::new(tokio::sync::Semaphore::new(MAX_FILE_OPENS)),
+        }
+    }
 }
 
 impl Ser2Mcp {
@@ -337,16 +350,44 @@ impl Ser2Mcp {
         Ok(Closed { closed: true })
     }
 
+    /// 排队不占用阻塞线程。已经开始的文件调用无法撤回，名额必须随实际工作一起释放。
+    async fn file_task<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> ToolResult<T> + Send + 'static,
+    ) -> ToolResult<T> {
+        let slot = self.file_opens.clone().acquire_owned().await.map_err(|_| {
+            IoError::new(
+                ErrorCode::InternalError,
+                ErrorStage::FileOpen,
+                "文件准备已停止",
+            )
+        })?;
+        let abandoned = CancellationToken::new();
+        let _cancel_on_drop = abandoned.clone().drop_guard();
+        manager::blocking(ErrorStage::FileOpen, move || {
+            let _slot = slot;
+            if abandoned.is_cancelled() {
+                return Err(IoError::new(
+                    ErrorCode::Cancelled,
+                    ErrorStage::FileOpen,
+                    "文件准备已取消",
+                ));
+            }
+            work()
+        })
+        .await
+    }
+
     async fn uart_send_estimate(
         self,
         args: SendEstimateArgs,
         cancel: CancellationToken,
     ) -> ToolResult<sendfile::Estimate> {
-        let opened = tokio::task::spawn_blocking(move || open_send_file(&args.path));
-        let (_, size) = tokio::select! {
+        let opened = self.file_task(move || open_send_file(&args.path).map(|(_, size)| size));
+        let size = tokio::select! {
             biased;
             _ = cancel.cancelled()=>return Err(IoError::new(ErrorCode::Cancelled,ErrorStage::FileOpen,"估算请求已取消")),
-            result = opened=>result.map_err(file_task_error)??,
+            result = opened=>result?,
         };
         sendfile::estimate(
             args.mode,
@@ -379,9 +420,7 @@ impl Ser2Mcp {
         let gap_ms = args.gap_ms.0;
         let max_duration_ms = args.max_duration_ms.map(|v| v.0);
         let prepare = async move {
-            let (file, total) = tokio::task::spawn_blocking(move || open(&args.path))
-                .await
-                .map_err(file_task_error)??;
+            let (file, total) = self.file_task(move || open(&args.path)).await?;
             if let Some(expected) = args.expected_raw_bytes
                 && expected.0 != total
             {
@@ -410,14 +449,6 @@ impl Ser2Mcp {
             send,
         })
     }
-}
-
-fn file_task_error(e: tokio::task::JoinError) -> IoError {
-    IoError::new(
-        ErrorCode::InternalError,
-        ErrorStage::FileOpen,
-        format!("文件准备任务失败: {e}"),
-    )
 }
 
 fn open_send_file(path: &str) -> ToolResult<(File, u64)> {
