@@ -7,20 +7,70 @@
 mod common;
 use common::{TempFile, call, connect};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 const CLOSED: &str = "COM_SER2MCP_NONEXISTENT";
 
+// 用包清单和本机平台共同确定要启动的程序，不执行指向包外的路径。
+fn dsh_executable(root: &Path) -> PathBuf {
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(root.join("package.json")).expect("发布包缺少 DSH 清单"),
+    )
+    .expect("DSH 清单不是合法 JSON");
+    assert_eq!(manifest["name"], "dsh-ser2mcp");
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    let platform = match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        "linux" => "linux",
+        other => panic!("未支持的发布平台 {other}"),
+    };
+    assert_eq!(manifest["dsh"]["bundle"]["platforms"], json!([platform]));
+    assert_eq!(manifest["dsh"]["bundle"]["patch"], "./cordis.patch.yml");
+    assert_eq!(manifest["exports"]["./package.json"], "./package.json");
+    assert_eq!(manifest["exports"]["./icon"], "./icon.svg");
+    assert_eq!(manifest["exports"]["./locale/*.json"], "./locale/*.json");
+    assert_eq!(manifest["private"], true);
+    assert!(manifest.get("scripts").is_none());
+    let binary = format!("ser2mcp{}", std::env::consts::EXE_SUFFIX);
+    assert_eq!(manifest["exports"]["./native"], format!("./{binary}"));
+    for (file, expected) in [
+        (
+            "cordis.patch.yml",
+            include_str!("../integrations/dsh/cordis.patch.yml"),
+        ),
+        (
+            "locale/en.json",
+            include_str!("../integrations/dsh/locale/en.json"),
+        ),
+        (
+            "locale/zh.json",
+            include_str!("../integrations/dsh/locale/zh.json"),
+        ),
+        ("icon.svg", include_str!("../integrations/dsh/icon.svg")),
+    ] {
+        let contents = std::fs::read_to_string(root.join(file))
+            .unwrap_or_else(|e| panic!("读取 {file} 失败: {e}"));
+        assert!(
+            contents.lines().eq(expected.lines()),
+            "包内 {file} 与源码不一致"
+        );
+    }
+    let path = root.join(binary);
+    assert!(
+        path.is_file() && !path.is_symlink(),
+        "发布包缺少独立的本平台程序"
+    );
+    path
+}
+
 #[tokio::test]
 async fn e2e_tool_registration_matches_shipped_skills() {
-    // 默认验证本次 Cargo 构建。发布流程显式传入压缩前的包目录，直接启动包内程序。
-    let package = std::env::var_os("SER2MCP_TEST_PACKAGE_DIR").map(|dir| {
-        std::path::PathBuf::from(dir)
-            .canonicalize()
-            .expect("发布包目录不存在")
-    });
+    // 默认验证本次 Cargo 构建。打包时先后用组装目录和解压目录验证同一份契约。
+    let package = std::env::var_os("SER2MCP_TEST_PACKAGE_DIR")
+        .map(|dir| PathBuf::from(dir).canonicalize().expect("发布包目录不存在"));
     let client = if let Some(root) = &package {
-        let binary = root.join(format!("ser2mcp{}", std::env::consts::EXE_SUFFIX));
-        assert!(binary.is_file(), "发布包缺少本平台程序");
+        let binary = dsh_executable(root);
         common::connect_command(tokio::process::Command::new(binary)).await
     } else {
         connect().await
@@ -29,6 +79,9 @@ async fn e2e_tool_registration_matches_shipped_skills() {
 
     // 响应结构与并发能力独立。宿主可通过 initialize 或工具描述确认运行中的实现。
     let info = client.peer_info().expect("缺少服务初始化结果");
+    let server = info.server_info.as_ref().expect("缺少 serverInfo");
+    assert_eq!(server.name, "ser2mcp");
+    assert_eq!(server.version, env!("CARGO_PKG_VERSION"));
     let instructions = info.instructions.as_deref().expect("缺少初始化说明");
     assert!(instructions.contains("不同串口可独立并行"));
     assert!(instructions.contains("实际入队顺序"));
@@ -85,6 +138,19 @@ async fn e2e_tool_registration_matches_shipped_skills() {
             source
         };
         assert!(skill.contains("Ser2McpResponseV1") && skill.contains("error.device_error"));
+        assert!(skill.contains("MCP_TOOL_ERROR") && skill.contains("mcp__ser2mcp__uart_available"));
+        // 宿主给模型看到的名称加前缀，服务的 tools/list 和参数表始终使用原生短名。
+        for alias in skill
+            .split('`')
+            .filter_map(|word| word.strip_prefix("mcp__ser2mcp__"))
+        {
+            if !alias.is_empty() {
+                assert!(
+                    tools.tools.iter().any(|t| t.name == alias),
+                    "{path} 中的 DSH 工具名无效：{alias}"
+                );
+            }
+        }
         assert!(skill.contains("`initialize`") && skill.contains("`instructions`"));
         assert!(skill.contains("实际入队") && skill.contains("`port_closing`"));
         let table = skill

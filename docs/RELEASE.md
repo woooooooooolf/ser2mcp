@@ -43,7 +43,9 @@ Release workflow 当前生成以下六个自定义资产：
 
 工作流会在构建前核对 `RUNNER_ARCH`。架构与名称不一致时必须失败，不能发布错误标注的产物。
 
-每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`docs/MCP_CONTRACT.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。Release 包不包含 `.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
+每个压缩包包含平台二进制、双语 README、许可证、`SECURITY.md`、`docs/DSH_INTEGRATION.md`、`docs/MCP_CONTRACT.md`、`scripts/linux-serial-permissions.sh`、`skills/` 和 Rust 文档。根目录同时提供 DSH 的 `package.json`、`cordis.patch.yml`、`icon.svg` 和 `locale/{zh,en}.json`。DSH 目录安装与通用 stdio 使用同一个程序和同两份 SKILL。无需额外的插件压缩包或市场索引。Release 包不包含 `.zcode-plugin/plugin.json`、`marketplace.json` 或仓库 `bin/` 目录。
+
+[平台打包脚本](../scripts/package_release.py)使用 [DSH 模板](../integrations/dsh/package.json.in)生成私有组合包 `dsh-ser2mcp`。`version` 来自 Cargo 根包，随本次构建生成，不需要在模板中手工升级。`engines.dsh` 独立声明宿主兼容范围。Windows 的 `platforms` 为 `["win32"]`，`./native` 指向 `./ser2mcp.exe`。Linux 和 macOS 分别为 `["linux"]` 与 `["darwin"]`，都指向包内可执行的 `./ser2mcp`。CPU 架构由平台矩阵和打包机检查。
 
 ## 3. 发布前置检查
 
@@ -99,7 +101,7 @@ Release workflow 当前生成以下六个自定义资产：
 
 ### 4.2 本地发布门禁
 
-CI 在三个平台上检查 stable Rust、延迟探针和 Python 辅助客户端。Ubuntu 额外运行 `cargo +1.88.0 check --locked --all-targets --all-features` 验证最低 Rust 版本。CI 与 Release 的构建均使用已提交的 `Cargo.lock`。
+CI 在三个平台上检查 stable Rust、延迟探针和 Python 辅助客户端。Ubuntu 额外运行 `cargo +1.88.0 check --locked --all-targets --all-features` 验证最低 Rust 版本。CI 与 Release 的构建均使用已提交的 `Cargo.lock`。CI 在优化构建后执行与正式流程相同的组装、压缩及回读测试，输出到 `target/ci-release`，不上传、不发布。
 
 在仓库根目录依次执行。Linux 和 macOS 使用 `python3` 运行 Python 测试。
 
@@ -128,6 +130,14 @@ python -B scripts/check_release.py $Tag --binary .\target\release\ser2mcp.exe
 ```
 
 Linux/macOS 使用 `python3 -B scripts/check_release.py "vX.Y.Z" --binary ./target/release/ser2mcp`，将示例标签替换为目标标签。脚本使用 Python 标准库和 `cargo metadata --no-deps --format-version 1 --locked --offline`，从仓库根目录的 `Cargo.toml` 定位 `ser2mcp` 包。
+
+本地可用下列命令演练本机平台包。先在干净构建目录中生成优化程序和 Rust 文档，默认使用 `target/`，也可设置 `CARGO_TARGET_DIR`。打包脚本仅使用 Python 3.8+ 标准库和本项目的 Rust 工具链。输出目录必须尚不存在。日常测试可省略 `--tag`，此时仍校验根包版本、DSH 元数据、MCP 初始化版本和包内文件，但不会要求 CHANGELOG 已存在对应的正式版本段。
+
+```powershell
+python -X utf8 -B scripts/package_release.py --tag $Tag --output target/release-check
+```
+
+Linux 和 macOS 使用 `python3 -X utf8 -B scripts/package_release.py --tag "$Tag" --output target/release-check`。更改 DSH 接入时，解压后还应按[接入指南](DSH_INTEGRATION.md)核对固定目录安装、工具命名、两份技能与启停。普通 CI 不修改或依赖本机 DSH 配置。可参考 [DSH 目录安装验收](../CONTRIBUTING.md#dsh-目录安装验收)，用 `scripts/check_dsh.mjs` 在临时 profile 中运行真实宿主测试。
 
 `tests/e2e.rs` 会启动本次构建的服务，将 `tools/list` 与两份 SKILL 的完整参数清单逐项比较。用独立的 JSON Schema Draft 2020-12 校验器验证每个工具的输入、输出和实际响应。修改契约时同步更新 [MCP 接口契约](MCP_CONTRACT.md)、SKILL、初始化提示、辅助客户端和中英文说明。发布准备与二进制同步之间，仓库 `bin/` 仍为上一版本，新增字段要说明如何按实际工具清单判断是否可用。当前开发构建保留 `Ser2McpResponseV1` 标识，错误对象须有九个必填字段，包含允许字符串或 null 的 `device_error`。
 
@@ -187,9 +197,9 @@ tag 已推送后不得自行移动、删除或重建；需要改写 tag 时必�
 
 tag push 会触发 `Release` workflow。必须等待三个 build job 和 publish job 全部成功。
 
-三个构建任务在打包前分别运行 `scripts/check_release.py`。脚本核对小写 `vX.Y.Z` 标签、根包版本和该平台刚构建的程序的 `--version` 输出，并检查第 4.1 节的发布说明。版本号各段除单独的 0 外不能有前导零。任一平台校验失败都会阻止发布。
+三个构建任务分别将 `--tag` 和矩阵中的 `--artifact` 传给 `scripts/package_release.py`，由它调用 `scripts/check_release.py` 的版本校验逻辑。脚本核对小写 `vX.Y.Z` 标签、根包版本和该平台刚构建的程序的 `--version` 输出，并检查第 4.1 节的发布说明。版本号各段除单独的 0 外不能有前导零。任一平台校验失败都会阻止发布。
 
-每个构建任务在压缩前用 `SER2MCP_TEST_PACKAGE_DIR` 指向本平台待打包目录。契约测试直接启动该目录下的程序，检查初始化提示、实际 `tools/list`、必填错误字段、两份 SKILL 与对应源码及参数表。这个测试不会打开串口。也可以在相同版本的源码目录中，将 `$PackageDir` 指向已解包的本平台产物复查。
+打包脚本在压缩前和重新解压后各运行一次契约测试，用 `SER2MCP_TEST_PACKAGE_DIR` 指向对应目录。测试先确认 DSH 清单的名称、版本、平台和导出入口，逐项核对补丁、图标和语言文件，再直接启动包内程序，检查 `initialize`、实际 `tools/list`、必填错误字段及两份 SKILL 的内容与参数表。这个测试不会打开串口。两个目录的文件清单和 SHA-256 全部一致且测试通过后才输出压缩包及其校验文件。也可以在相同版本的源码目录中，将 `$PackageDir` 指向已解包的本平台产物复查。
 
 ```powershell
 $previousPackage = $env:SER2MCP_TEST_PACKAGE_DIR
@@ -202,7 +212,7 @@ try {
 }
 ```
 
-`publish` 再次核对标签与根包，提取指定版本到 `release-notes.md`。目标版本缺失、重复、格式错误或正文为空时直接失败。只有校验成功后才调用 `gh release create --verify-tag --notes-file release-notes.md`，要求远端已有该标签，始终使用这一段说明。
+`publish` 下载三个平台的构建产物后执行 `python3 -B scripts/package_release.py --check-assets dist --tag "$GITHUB_REF_NAME"`。目录必须恰好包含当前版本的六个指定文件，所有 `.sha256` 的摘要和文件名都要匹配。缺失、多余、混版或校验失败时中止发布。随后再次核对标签与根包，提取指定版本到 `release-notes.md`。目标版本缺失、重复、格式错误或正文为空时直接失败。只有校验成功后才调用 `gh release create --verify-tag --notes-file release-notes.md`，要求远端已有该标签，始终使用这一段说明。
 
 Release 验收条件：
 
@@ -213,6 +223,7 @@ Release 验收条件：
 - 三个平台压缩包和三个 `.sha256` 共六个自定义资产齐全
 - Windows/Linux/macOS 资产名称与第 2 节完全一致
 - 解压后可从中英文 README 打开 MCP 接口契约、DSH 接入指南、安全说明、两份 SKILL 及许可证
+- 同一解压目录可交给 DSH 插件管理器，`./native` 指向对应平台程序，技能来自本包，仓库根目录无需安装插件
 
 可使用：
 
@@ -284,7 +295,7 @@ $Sidecars | ForEach-Object {
 $LauncherHashBefore = (Get-FileHash -Algorithm SHA256 -LiteralPath 'bin/ser2mcp').Hash
 ```
 
-提取压缩包后，将三个平台二进制复制到上表目标，并执行以下更新：
+DSH 清单随平台包分发，不复制到仓库根目录。提取压缩包后，将三个平台二进制复制到上表目标，并执行以下更新。
 
 1. 把 `.zcode-plugin/plugin.json` 的 `version` 与 `marketplace.json` 中对应插件条目的 `version` 同步更新为 `X.Y.Z`。
 2. 核对 `.zcode-plugin/plugin.json` 与 `marketplace.json` 插件条目的 `name`、`version`、`description` 和 `description_i18n` 完全一致；市场顶层 `name` / `owner` 以及插件 `source` 仍指向既有仓库结构。
@@ -378,7 +389,8 @@ git for-each-ref --format="%(objectname) %(objecttype) %(*objectname) %(*objectt
 - [ ] 已取得创建 tag 和 Release 的明确授权
 - [ ] `main` 干净且与 `origin/main` 分歧 `0 0`
 - [ ] Cargo/lock/CHANGELOG 已更新，ZCode 插件清单与 `bin` 尚未提前更新
-- [ ] 本地发布门禁通过；相关串口改动已完成硬件验证
+- [ ] 本地发布门禁通过，相关串口改动已完成硬件验证
+- [ ] 平台包压缩前和解压后的 DSH 元数据、程序与 SKILL 契约通过，DSH 接入变更已做目录安装复验
 - [ ] 发布准备提交已推送，精确提交的三平台 CI 成功
 - [ ] annotated tag 已推送，peeled commit 正确
 - [ ] Release workflow 成功，说明和六个资产通过验收

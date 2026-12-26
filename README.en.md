@@ -8,9 +8,9 @@
 
 ser2mcp is a local UART serial-port MCP server. It exposes port discovery, configuration, I/O, output matching, and file sending as standard MCP tools for AI clients that support stdio MCP servers.
 
-**Keep the program and SKILLs together.** The development tree still ships V1.0.2 in `bin/`. Its interface differs from the SKILLs in this tree. For development, build from source and use `skills/` from the same checkout. For a release, take both from one release archive.
+**Keep the program and SKILLs together.** For a release, use the executable and both skills from one platform archive. For development, build the program and use `skills/` from the same checkout. If `bin/` still contains V1.0.2, keep it separate from the newer skills.
 
-The two programs may report the same version. For this build, check `tools/list` for `outputSchema.title` equal to `Ser2McpResponseV1` and a required, nullable `device_error` field in the error object. Earlier development builds may share only the title. See the [MCP contract](docs/MCP_CONTRACT.md).
+Development and release builds may report the same version. For this build, check `tools/list` for `outputSchema.title` equal to `Ser2McpResponseV1` and a required, nullable `device_error` field in the error object. Earlier development builds may share only the title. See the [MCP contract](docs/MCP_CONTRACT.md).
 
 Prebuilt packages target Windows x64, Linux x64 and macOS ARM64. Build from source for other architectures.
 
@@ -24,7 +24,79 @@ Prebuilt packages target Windows x64, Linux x64 and macOS ARM64. Build from sour
 
 ## Install and Connect
 
-Download a prebuilt package for your platform from [Releases](https://github.com/woooooooooolf/ser2mcp/releases), or build from source with Rust 1.88 or newer:
+### DeepSeek Harness (DSH) directory installation
+
+#### Copy this prompt to your DSH Agent (recommended)
+
+Copy the prompt below to install from a stable release. **The official V1.0.2 archives have no DSH bundle.** For a verified local build, expand “Install from a local directory” below and copy only that prompt.
+
+If you already have a ser2mcp bundle, a server named `ser2mcp` or manually installed ser2mcp skills, read the [migration guide](docs/DSH_INTEGRATION.md#迁移和升级) first. To check an existing installation, use the [verification prompt](docs/DSH_INTEGRATION.md#3-验收与使用).
+
+<!-- dsh-install-release -->
+```text
+Install ser2mcp in this DSH profile.
+Check all list_bundles pages in plugin_manager, mcp__ser2mcp__* tools, server settings (including disabled entries)
+and user and workspace skills. Stop and report conflicts, unknown sources or unavailable checks.
+Request per-action approval. Do not delete, overwrite or bypass checks.
+
+Get the latest stable archive for the DSH host OS and CPU and its .sha256 only from
+https://github.com/woooooooooolf/ser2mcp/releases. Stop on filename or SHA-256 mismatch or an existing destination.
+Extract to a new permanent versioned directory. Avoid temporary paths and directories writable by untrusted users. Keep it in place.
+Check package.json for dsh-ser2mcp, the release version, platform and engines.dsh. Verify cordis.patch.yml,
+the executable and both skills. If any check fails or no compatible package exists, stop and report. No substitutes.
+
+Use plugin_manager with action=install_bundle, the absolute directory path as target and enabled=true.
+No separate MCP registration or skill copies. Check application and any nextStep.
+On restart-required, report the pending restart and stop. I’ll verify separately after restarting DSH.
+Stop and report other failures.
+
+Once active, verify one ser2mcp server with 14 tools and bundled skills ser2mcp-usage and ser2mcp-file-transfer.
+Call only mcp__ser2mcp__uart_available with {"port":"SER2MCP_TEST_UNOPENED"} on this server.
+Expect ok=true and result.open=false. Do not operate real ports. Report version, path, results and unverified items.
+```
+
+<details>
+<summary>Install from a local directory (already verified and extracted to a permanent location)</summary>
+
+Replace `<absolute path>` with the absolute path to the directory containing `package.json` and `cordis.patch.yml`.
+
+<!-- dsh-install-local -->
+```text
+Install ser2mcp in this DSH profile only from my verified directory "<absolute path>". No downloads.
+Check all list_bundles pages in plugin_manager, mcp__ser2mcp__* tools, server settings (including disabled entries)
+and user and workspace skills. Stop and report conflicts, unknown sources or unavailable checks.
+Request per-action approval. Do not delete, overwrite or bypass checks.
+
+Stop if the directory is temporary or writable by untrusted users. Keep it in place after installation.
+Verify package.json names dsh-ser2mcp. Check OS and CPU compatibility, engines.dsh,
+cordis.patch.yml, native executable and both skills. Stop and report failed checks.
+If this directory's bundle is active without conflicts, skip to verification.
+
+Use plugin_manager with action=install_bundle, the absolute directory path as target and enabled=true.
+No separate MCP registration or skill copies. Check application and any nextStep.
+On restart-required, report the pending restart and stop. I’ll verify separately after restarting DSH.
+Stop and report other failures.
+
+Once active, verify one ser2mcp server with 14 tools and bundled skills ser2mcp-usage and ser2mcp-file-transfer.
+Call only mcp__ser2mcp__uart_available with {"port":"SER2MCP_TEST_UNOPENED"} on this server.
+Expect ok=true and result.open=false. Do not operate real ports. Report version, path, results and unverified items.
+```
+
+</details>
+
+#### Manual installation (alternative)
+
+1. Check for conflicts, verify and extract the package using the [DSH guide](docs/DSH_INTEGRATION.md). Keep the directory containing `package.json`, `cordis.patch.yml`, the native executable and `skills/` in place.
+2. In **Plugins**, click **Add plugin** or use its arrow to choose **Install a third-party plugin**. Enter the absolute directory path, confirm `dsh-ser2mcp` and enable the whole bundle.
+3. Restart if prompted, then [verify the installation](docs/DSH_INTEGRATION.md#3-验收与使用). Keep the extracted directory. Do not register an extra server or copy skills separately.
+
+### Generic stdio setup
+
+Download the prebuilt program for your platform from [Releases](https://github.com/woooooooooolf/ser2mcp/releases). Skip this section if the DSH bundle already provides the same server.
+
+**Optional source build**
+
+Use Rust 1.88 or later. The commands below build a standalone stdio server. To build an installable DSH directory package, follow the DSH instructions in `CONTRIBUTING.md` in the source checkout.
 
 ```bash
 git clone https://github.com/woooooooooolf/ser2mcp.git
@@ -51,14 +123,6 @@ Running `ser2mcp` without arguments starts the MCP stdio server. Generic client 
 ```
 
 Windows path example: `"command": "C:\\tools\\ser2mcp.exe"`. Logs go to stderr; set `RUST_LOG` to adjust the level (default: `info`).
-
-### DeepSeek-Harness Integration
-
-Tell the Agent in DSH:
-
-> Install the program and SKILLs from the same [ser2mcp release archive](https://github.com/woooooooooolf/ser2mcp/releases) into DSH, following [docs/DSH_INTEGRATION.md](docs/DSH_INTEGRATION.md) to complete the deployment.
-
-The Agent should follow the configuration and directory conventions of the installed DSH version, register the stdio MCP server, and install both matching SKILLs.
 
 ### ZCode Plugin Marketplace Install
 
@@ -119,7 +183,7 @@ The repository includes two portable Agent Skills:
 - [`ser2mcp-usage`](skills/ser2mcp-usage/SKILL.md): complete interactive-tool parameters, selection, encoding, completion detection, buffering, and recovery
 - [`ser2mcp-file-transfer`](skills/ser2mcp-file-transfer/SKILL.md): complete file-tool parameters, authorization, estimation, peer setup, EOF, cancellation, and end-to-end reconciliation
 
-The ZCode plugin loads both SKILLs. Claude Code, Codex, and other agents can mount `skills/` into their respective skill directories.
+Both the DSH bundle and the ZCode plugin load these two SKILLs. Claude Code, Codex, and other agents can mount `skills/` into their respective skill directories.
 
 Important semantic boundaries:
 
@@ -178,9 +242,11 @@ For example, an exchange that receives 12000 bytes returns `offset=0`, `bytes=81
 
 Async Rust applications can use `open_configured`, `available_async`, `clear_async` and `close_cancellable` to keep driver calls, status sampling and cleanup off Tokio workers. `open`, `available` and `clear` remain synchronous.
 
-Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](examples/loopback.rs).
+Rust callers obtain a single-use `PortRequest` with `manager.request(port, cancel)?`, then call its I/O, matching, configuration or transfer methods. Use `page_size(PageSize::try_from(n)?)` for the page size and `read_snapshot(id, offset)` for replay. Pass `Default::default()` when no external cancellation is needed. See [loopback](https://github.com/woooooooooolf/ser2mcp/blob/main/examples/loopback.rs).
 
-## CLI and conditional execution
+## CLI and conditional execution (source checkout only)
+
+Platform archives omit `scripts/mcp_cli.py`. Run the following commands from the matching source checkout.
 
 The helper script runs its action list sequentially. Use a client that can submit concurrent requests to work on several ports in parallel.
 
@@ -200,7 +266,9 @@ The example assumes a device that accepts `ARM`, replies with the complete line 
 ]
 ```
 
-## Validation and Development
+## Validation and Development (source checkout only)
+
+The Cargo commands, examples and tests below require `Cargo.toml`, `examples/` and the test files from the source repository.
 
 ```bash
 cargo fmt --all --check

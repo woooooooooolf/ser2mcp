@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "ser2mcp serial tools",
+    "description": "List, configure, read and write local serial ports. Match byte sequences and send files with two companion skills."
+  }
+}

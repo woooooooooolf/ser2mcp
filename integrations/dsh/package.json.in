@@ -1,0 +1,21 @@
+{
+  "name": "dsh-ser2mcp",
+  "version": "$version",
+  "private": true,
+  "description": "Local UART tools and companion skills for DeepSeek Harness.",
+  "engines": {
+    "dsh": "^0.3.0-rc.5"
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    "./native": "./$binary",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": ["$platform"]
+    }
+  }
+}

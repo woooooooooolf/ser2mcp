@@ -6,7 +6,7 @@
 
 ### Breaking changes
 
-- 移除 Reasonix 插件清单和旧的空 MCP 安装模板。原用户可在支持 stdio 的客户端中直接配置 `ser2mcp` 程序路径，加载同版本的两份 SKILL。ZCode 和 DSH 接入方式不变。
+- 移除 Reasonix 插件清单和旧的空 MCP 安装模板。原用户可在支持 stdio 的客户端中直接配置 `ser2mcp` 程序路径，加载同版本的两份 SKILL。ZCode 与通用 stdio 接入保留。
 - 文件发送的 `gap_ms` 仅在相邻两个非空输出片之间等待，估算扣除末片间隔。`Ser2McpResponseV1` 错误对象新增必填且可空的 `device_error`。CLI 和探针在调用工具前同时核对标题和错误字段。
 - `mcp_cli.py` 默认要求两个 expect 命中、文件发送完整结束。未满足时返回 `require_failed` 并停止。显式 `require` 可指定预期结果。延迟探针的所有模式都要求显式端口，非法参数不再静默回退。
 - 14 个工具使用 `Ser2McpResponseV1`。成功读取 `structuredContent.result`，失败读取 `structuredContent.error`。已知工具的参数校验失败统一使用 `isError=true` 与 `invalid_argument`，协议错误继续通过 JSON-RPC 返回。
@@ -16,6 +16,7 @@
 
 ### Added
 
+- 为 Windows x64、Linux x64 和 macOS ARM64 平台包增加 DeepSeek Harness 目录安装。启用 `dsh-ser2mcp` 组合包即可加载本机 stdio 服务与两份技能。已有手动注册或旧技能的用户请先核对来源并迁移。
 - 新增分片匹配专项基准、线性 FIFO 差分测试、扫描位置计数和读线程争锁回归。CLI 增加按实际输出 Schema 预检的动作结果条件。
 - 同一服务实例的不同串口可独立并发。每次打开有独立的 FIFO 队列、接收快照、断线通知和文件进度。新增单工作线程、阻塞驱动、同口排队与双 PTY 回归。
 - 在连接状态中返回 `input_discarded` 和 `discard_error`，披露打开时的驱动输入清除结果。
@@ -55,6 +56,7 @@
 
 ### Docs
 
+- 更新 DSH 解压目录安装、同名服务和技能迁移、启停与回退说明。两份共享 SKILL 补充 DSH 工具名前缀和错误文本处理。三平台 CI 和发布流程均验证压缩前及解压后的程序与技能，保持原六个发布资产。
 - 同步双语条件执行示例、匹配和超时说明。文件传输 SKILL 增加按线上长度接收到临时文件、超时退出和恢复终端设置的示例，使用 Linux PTY 验证。
 - 同步并发能力识别、同口执行顺序、计时边界和关闭重开流程，说明如何用单工作线程复验双端口并发。
 - 新增 [MCP 接口契约](docs/MCP_CONTRACT.md)，随平台压缩包交付。同步中英文 README、MCP 工具说明及两份 SKILL，补充预编译版能力判断、取消边界、文件长度核验、分页重读、断线排尾与内存留存说明。

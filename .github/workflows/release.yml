@@ -49,81 +49,20 @@ jobs:
       - name: 构建 release 二进制
         run: cargo build --locked --release
 
-      - name: 核对标签、根包、程序版本与发布说明
-        shell: bash
-        run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            python -X utf8 -B scripts/check_release.py "$GITHUB_REF_NAME" --binary target/release/ser2mcp.exe
-          else
-            python3 -B scripts/check_release.py "$GITHUB_REF_NAME" --binary target/release/ser2mcp
-          fi
-
       - name: 生成 Rust 文档
         run: cargo doc --locked --no-deps
 
-      - name: 组装发布包
+      - name: 核对版本、组装 DSH 目录并验证压缩前后的程序及技能
         shell: bash
         run: |
-          VERSION="V${GITHUB_REF_NAME#v}"
-          PKG="release/${{ matrix.artifact }}-$VERSION"
-          mkdir -p "$PKG/docs"
-          if [ -f target/release/ser2mcp.exe ]; then
-            cp target/release/ser2mcp.exe "$PKG/"
-          else
-            cp target/release/ser2mcp "$PKG/"
-          fi
-          cp README.md README.en.md SECURITY.md LICENSE-MIT LICENSE-APACHE "$PKG/"
-          cp docs/DSH_INTEGRATION.md docs/MCP_CONTRACT.md "$PKG/docs/"
-          mkdir -p "$PKG/scripts"
-          cp scripts/linux-serial-permissions.sh "$PKG/scripts/"
-          cp -r skills "$PKG/"
-          cp -r target/doc/* "$PKG/docs/"
-          # rustdoc 不再生成根 index.html，补一个重定向页作为文档入口
-          cat > "$PKG/docs/index.html" <<'EOF'
-          <!DOCTYPE html>
-          <html>
-          <head>
-            <meta charset="utf-8">
-            <meta http-equiv="refresh" content="0; url=ser2mcp/index.html">
-            <title>ser2mcp docs</title>
-          </head>
-          <body><a href="ser2mcp/index.html">ser2mcp Rust 文档</a></body>
-          </html>
-          EOF
-
-      - name: 启动包内程序，核对实际工具契约和配套 SKILL
-        shell: bash
-        run: |
-          PKG="release/${{ matrix.artifact }}-V${GITHUB_REF_NAME#v}"
-          SER2MCP_TEST_PACKAGE_DIR="$PKG" cargo test --locked --test e2e e2e_tool_registration_matches_shipped_skills -- --exact
-
-      - name: 打包压缩
-        shell: bash
-        run: |
-          VERSION="V${GITHUB_REF_NAME#v}"
-          PKG="release/${{ matrix.artifact }}-$VERSION"
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            powershell -NoProfile -Command "Compress-Archive -Path '$PKG' -DestinationPath '$PKG.zip' -CompressionLevel Optimal"
-          else
-            tar -czf "$PKG.tar.gz" -C release "$(basename "$PKG")"
-          fi
-          rm -rf "$PKG"
-
-      - name: 生成 sha256 校验和
-        shell: bash
-        run: |
-          cd release
-          python3 - <<'PY'
-          import glob, hashlib
-          for f in glob.glob("*.zip") + glob.glob("*.tar.gz"):
-              h = hashlib.sha256(open(f, "rb").read()).hexdigest()
-              open(f + ".sha256", "w").write(f"{h}  {f}\n")
-          PY
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} -X utf8 -B scripts/package_release.py \
+            --tag "$GITHUB_REF_NAME" --artifact "${{ matrix.artifact }}" --output release
 
       - name: 上传产物
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
+          if-no-files-found: error
           path: |
             release/*.zip
             release/*.tar.gz
@@ -141,6 +80,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: 核对三个平台共六个资产及其 SHA-256
+        run: python3 -B scripts/package_release.py --check-assets dist --tag "$GITHUB_REF_NAME"
 
       - name: 核对标签与根包并提取唯一、非空的 CHANGELOG 版本段
         shell: bash

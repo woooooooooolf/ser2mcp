@@ -24,6 +24,20 @@ ser2mcp 最初是个人使用的小工具，让本地串口能被 AI 助手直�
 4. 提交并 push，然后创建 Pull Request
 5. 在 PR 描述中说明改动动机、实现方式与测试情况
 
+## DSH 目录安装验收
+
+普通开发和 CI 只需要 Rust 与 Python。更改 DSH 接入时，先用 `cargo doc --locked --no-deps` 和 `cargo build --locked --release` 生成文档与程序。再运行 `python -X utf8 -B scripts/package_release.py --output target/dsh-check`，输出路径须尚不存在。请只使用可信的本次构建，并校验压缩包后解压。
+
+已安装 DeepSeek Harness 桌面版的开发者可用 [check_dsh.mjs](scripts/check_dsh.mjs) 做离线宿主测试。依次传入 DSH 的 `resources/app` 和解压后包含 `package.json`、`cordis.patch.yml` 的目录。Windows PowerShell 示例中，先让 `$PackageDir` 指向该目录。
+
+```powershell
+$App = Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness\resources\app'
+$Node = Join-Path $App 'runtime\primary-runtime\dependencies\node\bin\node.exe'
+& $Node --expose-internals scripts/check_dsh.mjs $App $PackageDir
+```
+
+其他系统可用对应的 Node 运行 `node --expose-internals scripts/check_dsh.mjs "$App" "$PackageDir"`。脚本依赖 DSH 桌面运行库及其自带的 pnpm，验证基线为 `0.3.0-rc.5`。它先隔离 HOME 与 profile，再导入 DSH 模块，只安装临时复制的目录。两轮加载会检查 14 个工具、两份技能、旧技能遮蔽、同名服务冲突、成功与失败结果，最后禁用并移除测试注册。无需模型、串口或个人凭据。测试不会操作现有插件配置，也不验证桌面 UI 和热重载。
+
 ## 提交规范
 
 - 提交信息用简洁的中文或英文，说明「做了什么」与「为什么」

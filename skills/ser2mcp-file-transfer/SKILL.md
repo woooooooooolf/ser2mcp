@@ -7,11 +7,15 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 ## 确认服务能力
 
-先看当前连接的 `tools/list`。确认所需工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，错误对象声明下文九个必填字段，其中 `device_error` 允许字符串或 null。缺少该字段的同名旧开发程序须使用配套 SKILL。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
+**在 DeepSeek Harness（DSH）中**，若工具清单使用 `mcp__ser2mcp__` 前缀，下文的文件工具分别对应 `mcp__ser2mcp__uart_send_estimate`、`mcp__ser2mcp__uart_send_file` 和 `mcp__ser2mcp__uart_send_cancel`。核对进度用 `mcp__ser2mcp__uart_available`。只给工具名加一次前缀，参数不变。其他宿主按其实际清单调用。
+
+若 DSH 只呈现文本，解析其中的 JSON，检查 `ok`、`result.reason` 和进度。`MCP_TOOL_ERROR` 的消息若含 JSON，查看 `error.code`、`error.written`、`error.chunks` 和 `error.device_error`。缺少回执时先查状态并与对端核实，不自动重发。
+
+能查看当前连接的 `tools/list` 时，确认所需工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，错误对象声明下文九个必填字段，其中 `device_error` 允许字符串或 null。缺少该字段的同名旧开发程序须使用配套 SKILL。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
 
 `isError=true`、`structuredContent.ok=false` 时读取 `structuredContent.error` 的 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks`、`snapshot` 和 `device_error`。协议错误、超时或取消也可能没有工具结果。收到错误时先核对设备，不自动重发。
 
-V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredContent`，不接受 `expected_raw_bytes`，也没有接收分页。使用旧程序时请使用配套发布包的 SKILL，确保源文件稳定，避免在文件准备期间关闭重开。不要仅凭版本号判断能力。
+V1.0.2 正式发布的预编译程序没有该输出契约，业务字段直接在 `structuredContent`，不接受 `expected_raw_bytes`，也没有接收分页。使用旧程序时请使用配套发布包的 SKILL，确保源文件稳定，避免在文件准备期间关闭重开。不要仅凭版本号判断能力。
 
 当 `tools/list` 中 `uart_read` 有 `limit_bytes` 时，两个 expect 的匹配前缀也会分页。请同时遵循以下规则。
 
@@ -19,9 +23,11 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 - `reason="device_error"` 表示传输过程中读线程异常退出。若准备时设备已断开，检查 `error.code="device_disconnected"`。文件发送在分片间等待也会被唤醒，已提交的写入不能撤回。核对 `sent_bytes`、`chunks`、`device_error` 和 `uart_available.send`。先排空需要保留的快照和断线尾部，待 `uart_available` 同时显示 `draining=false` 和 `pending=false` 后，再关闭并检查设备。
 - 文件发送不会消费串口上行。`uart_clear` 会使已保留的接收快照失效并丢弃活动缓冲，不能用来复位板端接收器。
 
+**DSH 安装验收无需打开串口。** 确认只有一个 `ser2mcp` 服务，提供 14 个工具，两份技能均来自当前组合包。对串口服务只调用 `mcp__ser2mcp__uart_available`，参数为 `{"port":"SER2MCP_TEST_UNOPENED"}`。预期 `ok=true` 且 `result.open=false`。不要操作真实串口、访问待传文件或发送接收命令。未显示的清单项标为未核实。仅验收安装时，到此停止，不执行下方设备示例。
+
 ## 5 步最小流程
 
-本例用于受控的 Linux 串口环境。先确认对端具备所需命令，且接收器异常退出时后续字节不会进入交互式 Shell。未满足时请改用失败后仍独占输入的专用接收器。设备自有协议的收尾、重试和校验按设备定义执行。
+仅在用户已授权将指定文件发往指定设备、确认端口与协议后使用。本例用于受控的 Linux 串口环境。先确认对端具备所需命令，且接收器异常退出时后续字节不会进入交互式 Shell。未满足时请改用失败后仍独占输入的专用接收器。设备自有协议的收尾、重试和校验按设备定义执行。
 
 1. `uart_send_estimate {path: "C:/tmp/fw.bin", mode: "text", chunk_size: 256, baudrate: 115200}`。记下原始 `file_size` 与线上 `est_sent_bytes`。
 2. 将下文的接收命令按实际长度和时限填好，作为 `uart_expect` 的 `data`。使用 `mode="text"`、`newline="lf"`、`pattern="SER2MCP_RX_READY"`、`pattern_mode="text"`、`match_scope="new"`。等待 `matched=true`、`overflow_delta=0`、`read_error=null`，核实就绪标记并取完快照余页。
@@ -92,7 +98,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 | `max_duration_ms` | 可选，1 到 18446744073709551615 毫秒。默认不限制。到期后停止提交新的写入，可能返回不足一片的进度。 |
 | `baudrate` | 只用于估算，默认 115200；应与实际串口波特率一致。 |
 
-工具参数按十进制原文精确判断整数。`1.0` 和 `1e2` 可用，非整数会被拒绝。大整数使用能保留完整有效位的客户端。stdio 的 JSON 请求每行最多 16 MiB，含行尾。
+工具参数按十进制原文精确判断整数。`1.0` 和 `1e2` 可用，非整数会被拒绝。大整数使用能保留完整有效位的客户端。DSH 等 JavaScript 宿主可能在发送前舍入超过 `2^53 - 1` 的整数，无法保证精度时不要用这些值进行长度对账。stdio 的 JSON 请求每行最多 16 MiB，含行尾。
 
 耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + max(est_chunks - 1, 0) × gap_ms`。`est_chunks` 按非空输出片计。Base64 收尾的补位或换行可独立成片，空文件和单输出片均无等待。
 
@@ -100,7 +106,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 Windows 的 `read_timeout_ms` 同时设置驱动写总超时常量和不超过 100 毫秒的读兜底。设为 0 时立即读且不设写总时限。不要用它代替传输时限。
 
-1 MiB 文件在 115200、8N1、`gap_ms=0` 下，text 估算约 91 秒，base64 约 123 秒，另需预留刷新和调度时间。仓库的 ZCode 清单设置了 `timeoutMs=90000`。若宿主将它用作单次调用时限，两种传输都超出预算。先核对宿主配置和 `uart_send_estimate`。
+1 MiB 文件在 115200、8N1、`gap_ms=0` 下，text 估算约 91 秒，base64 约 123 秒，另需预留刷新和调度时间。DSH 组合包设置 `toolCallTimeoutMs=600000`。长传输仍须计入排队、文件准备和驱动时间。仓库的 ZCode 清单设置了 `timeoutMs=90000`。若宿主将它用作单次调用时限，两种传输都超出预算。先核对宿主配置和 `uart_send_estimate`。
 
 长传输的时限选择：先用 estimate 取得 `est_time_ms`。若宿主工具超时已知，先确保它大于完整传输估算；`max_duration_ms` 可从 `max(est_time_ms × 1.5, est_time_ms + 30000)` 起步，并至少给宿主保留 5–10 秒返回余量。若宿主超时容不下估算与余量，应先提高宿主超时或缩小任务，而不是设置一个必然截断的短时限；被截断的 base64 流不能假定可直接续传。
 
@@ -118,7 +124,7 @@ Windows 的 `read_timeout_ms` 同时设置驱动写总超时常量和不超过 1
 
 - `reason="completed"` 表示已完成全部刷新和源文件结尾检查，仍需对端对账。末次写入或刷新期间的时限到达、迟到的取消不会推翻已完成的发送。`uart_send_cancel.cancelled=true` 只确认发出过请求，最终记录查 `uart_available.send`。
 - `reason="duration_limit"`：调用方显式设置的 `max_duration_ms` 到达，发送在检查点停止。检查 `sent_bytes` 和对端残留；不要把部分 base64 数据当成可直接续接的完整编码流。
-- 使用 `scripts/mcp_cli.py` 时，文件动作默认要求 `reason="completed"`。如需核对写入量，可在动作顶层加 `require`，例如原始 5 字节文件指定 `"require":{"sent_bytes":5,"device_error":null,"overflow_delta":0}`。未满足时脚本停止，查看 `error.result` 中的进度。该条件只控制后续动作，不能撤回当前发送，也不能替代对端对账。
+- 使用源码仓库中的 `scripts/mcp_cli.py` 时，文件动作默认要求 `reason="completed"`。如需核对写入量，可在动作顶层加 `require`，例如原始 5 字节文件指定 `"require":{"sent_bytes":5,"device_error":null,"overflow_delta":0}`。未满足时脚本停止，查看 `error.result` 中的进度。该条件只控制后续动作，不能撤回当前发送，也不能替代对端对账。
 - `reason="cancelled"`：由 `uart_send_cancel`、目标端口的 `uart_close`，或宿主实际发送的客户端取消通知中止。MCP 请求被取消时，宿主可能收不到该调用的结果，可在连接仍在时查 `uart_available.send`。停止等待、结束 Agent 任务或客户端超时本身不保证服务器收到取消。检查对端残留并清理后再决定是否重发。
 - `reason="device_error"`：读线程检测到致命错误，如设备断开。即使写调用曾成功，也不要认为设备收到数据；查看 `device_error` 并停止对账假设。
 - 驱动写入或刷新失败时保留 `write_failed` 或 `flush_failed`。若此时也已观察到断线，`error.device_error` 会同时提供诊断。文件读取或驱动故障的 `send.last_reason` 为 `error`。核对 `error.written`、`error.chunks` 和对端残留，不自动重发。
