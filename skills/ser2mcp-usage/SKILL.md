@@ -7,11 +7,11 @@ description: 通过 ser2mcp 的 uart_* MCP 工具操作 UART/COM 串口设备。
 
 ## 确认服务能力
 
-先检查 `tools/list`。若目标工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，按下面的规则处理每次调用。
+先检查 `tools/list`。目标工具的 `outputSchema.title` 应为 `Ser2McpResponseV1`，错误对象须声明以下九个必填字段，其中 `device_error` 允许字符串或 null。同名旧开发构建缺少该字段时，先切换到配套程序和 SKILL。
 
 1. 先检查 JSON-RPC 协议错误。读取 `structuredContent`，若宿主只展示文本，则解析其中同一份 JSON。
 2. `ok=true` 对应 `isError=false`。读取 `result` 内的字段，例如 `result.ports`、`result.matched` 或 `result.snapshot`。下文省略 `result.` 前缀。仍需判断 `reason`、设备响应和进度。
-3. `ok=false` 对应 `isError=true`。读取 `error.code`、`error.stage`、`error.message`、`error.field`、`error.written`、`error.consumed_bytes`、`error.chunks` 和 `error.snapshot`。按代码判断原因，不依赖文案。不要把失败或没有回执当作可安全重发。
+3. `ok=false` 对应 `isError=true`。读取 `error.code`、`error.stage`、`error.message`、`error.field`、`error.written`、`error.consumed_bytes`、`error.chunks`、`error.snapshot` 和 `error.device_error`。按代码判断原因，不依赖文案。不要把失败或没有回执当作可安全重发。
 4. 参数使用声明的原生类型和小写枚举，未用字段直接省略。未知字段、类型错误和显式 `null` 返回 `code="invalid_argument"`、`stage="validate"`。按 `field` 修正单个字段，组合错误时它可能为 null。
 
 V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `structuredContent`，没有分页或文件长度保护。旧程序请使用对应发布包的 SKILL，省略工具未声明的参数，提前过滤大输出，取消后先核对是否已经写入。不要仅凭开发构建的版本号推断能力。
@@ -84,6 +84,8 @@ V1.0.2 预编译程序没有上述契约标识，业务字段直接位于 `struc
 
 ## 输入检查
 
+- stdio 的 JSON 请求每行最多 16 MiB，含行尾。数字按精确值判断，`1.0`、`1e2` 合法，非整数会被拒绝。请用能保留整数精度的客户端。
+
 - 打开后看 `result.input_discarded`。true 表示驱动确认清除旧输入，false 表示失败并附上 `discard_error`，null 表示未请求或端口未打开。失败时先确认设备状态，避免旧提示触发回复。`uart_clear` 只影响服务端缓冲和快照。
 - `port` 是非空串口名。`uart_configure` 除 `port` 外至少传一项配置，省略项保持原值。`buffer_size` 和 `discard_on_open` 只属于 `uart_open`。
 - 打开默认 115200、8 数据位、1 停止位、无校验、无流控。`data_bits` 允许 5 到 8，`stop_bits` 允许 1 或 2，`parity` 为 `none/even/odd`，`flow_control` 为 `none/software/hardware`。打开时 `discard_on_open` 默认 true。
@@ -137,6 +139,7 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 
 - `snapshot.remaining_bytes>0` 时，新 `uart_exchange`、`uart_expect`、`uart_expect_send` 返回 `code="snapshot_pending"`，不会写入或匹配。先补读。若用户允许丢弃全部未读内容和重读能力，才使用 `uart_clear`。
 - `pending` 等价于 `buffered_bytes>0`。未读量等于快照余页加活动环形缓冲，可能大于 `buffer_size`。快照读完时，`pending=true` 表示设备还有另一批数据。`pending=false` 只反映当时状态。
+- 收到双向控制字符、零宽空格、字连接符或 BOM 时，`text` 整页改用 `hex`，`text-escaped` 按原始字节输出 `\xNN`。不改变匹配和快照。需要核实可疑文本时只看 `hex`。
 - 页边界可能拆开 UTF-8 字符。`text` 按页判定，可降级为 `hex`。`text-escaped` 可能将半个字符显示为转义字节。要逐字节还原时用 `hex` 逐页解码，再按偏移拼接。
 - 续页及重读不推进溢出基线，页顶层 `overflow_delta` 为 0。新到数据仍可在活动环中溢出，下一批捕获会报告新增覆盖。如丢失首响应，查看 `snapshot.overflow_delta` 和 `snapshot.overflow_total` 取得捕获时的计数，不能逐页累加。
 
@@ -173,7 +176,7 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - 需要确认新命令的结果时选 `match_scope="new"`，并避开输入回显。等待已发生的启动或传输结束事件时保留 `buffer`。`timeout_ms=0` 只检查本轮探测开始时已到且仍保留的字节，后台扫描期间迟到的标记不会触发回复。
 - 服务收到 MCP `notifications/cancelled` 后，会中止该请求尚在排队的 I/O、文件准备、输入等待和待触发的回复。已提交的写入不能撤回，取消通知本身没有完成回执，宿主停止等待不等于通知已送达。
 - `uart_close` 先中止该连接的排队、准备和输入等待，请求停止活动发送，再等待收尾。已开始的驱动调用返回后才能让出队列。关闭中拒绝新的普通 I/O 和配置。同名重开时旧任务不会转入新连接。回收期间即使 `uart_available` 显示 `open=false`，重开仍可能返回 `port_closing`。请等待正常关闭返回 `closed=true`。
-- `port_not_open`、`port_already_open`、`port_closing`、`session_changed` 先核对真实连接。`configure_failed` 时可能已部分生效。`read_failed`、`write_failed`、`flush_failed` 应同时看失败阶段与进度。`reply`、`reply_write`、`reply_flush` 表示匹配后的回复环节。
+- `port_not_open`、`port_already_open`、`port_closing`、`session_changed` 先核对真实连接。`configure_failed` 时可能已部分生效。`read_failed`、`write_failed`、`flush_failed` 应同时看失败阶段与进度。写入或刷新失败时检查 `error.device_error`，若有断线诊断先排尾，切勿重发。`reply`、`reply_write`、`reply_flush` 表示匹配后的回复环节。
 - `written` 是驱动明确接受的字节数。`stage="read"` 且 `written>0` 时，命令已经写出，先检查 `uart_available` 和设备状态。`consumed_bytes` 记录已取走的字节数，已消费内容不再参与实时匹配，错误中带 `snapshot` 时仍可通过 `uart_read` 取回。没有结果或缺少进度字段时，不要推断写入量为零。未知工具或请求格式错误等协议失败可能没有工具进度。
 
 ## 处理终端状态
@@ -196,6 +199,6 @@ uart_read {port: "COM3", snapshot_id: "123-4", offset: 0, limit_bytes: 4096, rea
 - `buffer_size`：`1..=16 MiB`，只能在 `uart_open` 时设置；需调整时先关闭再重新打开端口
 - 所有工具都拒绝未知字段；拼写错误或把 `buffer_size` 传给 `uart_configure` 会返回参数错误
 - read/exchange/expect 的 `timeout_ms` 最大 `300000`，等待从轮到本次操作并完成可选发送后开始。宿主调用超时还需考虑排队、写入和返回开销。
-- `read_timeout_ms` 默认 500，作用于底层串口，可能同时影响写入。Windows 读线程初始化时另设 100 ms，Unix 的读句柄在打开时复制超时。请用 `timeout_ms` 调整工具的响应等待时间。
+- `read_timeout_ms` 默认 500，作用于底层驱动。Windows 打开和重配置时写总超时常量取配置值，读兜底取 `min(配置值, 100)` 毫秒。0 表示立即读且不设写总时限。Unix 读句柄在打开时复制超时。请用 `timeout_ms` 调整工具的响应等待时间。
 - 两个 expect 工具均按解码后的原始字节数判断，要求 `1..=min(65536, buffer_size)`，超出当前容量会在发送前拒绝。`ignore_ansi=true` 时还应为实际控制序列预留缓冲。
 - `uart_send_file` 轮到执行时才打开文件，按打开时长度发送。准备期间 `send.active=false`，进度保留上次记录。排队和打开文件不计入 `max_duration_ms`。需要在发送期间查进度或请求取消，宿主须允许并发或后续任务仍能访问同一服务。

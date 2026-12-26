@@ -21,15 +21,15 @@ uart_read、uart_exchange、uart_expect、uart_expect_send 可在动作顶层设
 重读旧页也从该页末尾接续。不会追读实时数据。分页异常时保留本页结果供排查。
 进程在整个动作序列内保持（串口状态不丢失）。
 动作的 timeout 以秒计，原调用与每次续页分别计时，默认每次 120 秒。客户端等待超时时请求取消并终止序列，已提交的写入仍可能执行。
-初始化后先检查 tools/list 声明的输出契约；旧版服务、协议或工具错误、分页异常和客户端超时均中止后续动作并退出 1。
+初始化后先检查 tools/list 的输出契约及必填的可空 error.device_error。旧版服务、协议或工具错误、分页异常和客户端超时均中止后续动作并退出 1。
 两个 expect 默认要求 matched=true，send_file 默认要求 reason=completed。普通读取允许超时和断线排尾。
-JSON 对象不允许重复键。执行前用 tools/list 校验预期字段。
+JSON 对象不允许重复键。args 的数字先按无符号 64 位整数精确检查，字段范围由服务逐项校验。
 动作顶层 require 可对首个 result 的标量字段作严格相等断言，例如 {"matched":true,"read_error":null,"overflow_delta":0}。
 显式 matched 或相应 reason 可覆盖默认预期，额外条件必须同时满足。失败时以 error.result 保留完整业务结果并停止。
 follow_pages 的后续页只检查分页连续性，不再套用原动作条件。
 """
 import json
-import math
+from decimal import Decimal, InvalidOperation
 import subprocess
 import sys
 import threading
@@ -138,12 +138,12 @@ class McpCli:
             if not isinstance(tool, dict) or not isinstance(tool.get("name"), str):
                 raise RuntimeError("tools/list 返回无效工具")
             schema = tool.get("outputSchema")
-            if isinstance(schema, dict) and schema.get("title") == "Ser2McpResponseV1":
+            if current_contract(schema):
                 required.discard(tool["name"])
                 schemas[tool["name"]] = schema
         if required:
             raise RuntimeError(
-                "tools/list 缺少工具或不支持 Ser2McpResponseV1，请核对工具名并升级 ser2mcp："
+                "tools/list 缺少工具或 Ser2McpResponseV1 错误字段不匹配（含可空的 device_error），请核对工具名和配套构建："
                 + ", ".join(sorted(required))
             )
         for index, act in enumerate(actions, 1):
@@ -245,6 +245,28 @@ def definition(root: dict, node: dict) -> dict:
         if not isinstance(node, dict) or "$ref" in node:
             raise ValueError("无效的字段定义")
     return node
+
+
+ERROR_FIELDS = {"code", "stage", "message", "field", "written", "consumed_bytes",
+                "chunks", "snapshot", "device_error"}
+
+
+def current_contract(schema) -> bool:
+    """早期开发版共用相同 title，仍须在执行动作前确认完整的错误字段。"""
+    if not isinstance(schema, dict) or schema.get("title") != "Ser2McpResponseV1":
+        return False
+    try:
+        error = definition(schema, schema["properties"]["error"])
+        fields = error["properties"]
+        required = error["required"]
+        if not isinstance(fields, dict) or not isinstance(required, list):
+            return False
+        types = fields["device_error"]["type"]
+        return (ERROR_FIELDS.issubset(required)
+                and all(isinstance(fields.get(name), dict) for name in ERROR_FIELDS)
+                and types in (["string", "null"], ["null", "string"]))
+    except (KeyError, ValueError, TypeError):
+        return False
 
 
 def accepts_value(spec: dict, value) -> bool:
@@ -372,13 +394,40 @@ def parse_plan(text: str):
         return result
 
     def finite_number(token):
-        number = float(token)
-        if not math.isfinite(number):
+        # 零乘任何十进制幂仍是零，超出 Decimal 指数上限的合法零也应接受。
+        if not token.lower().partition("e")[0].strip("-0."):
+            return Decimal(0)
+        try:
+            value = Decimal(token)
+        except InvalidOperation as error:
+            raise ValueError("动作序列中存在无效数值") from error
+        if not value.is_finite():
             raise ValueError("动作序列中存在非有限数值")
-        return number
+        return value
 
-    return json.loads(text, object_pairs_hook=unique_object, parse_float=finite_number,
+    # JSON 的小数和科学记数法先保留原始有效位。工具参数转换成精确整数，
+    # 客户端等待时间仍可带小数。不要把大指数扩展成巨大的任意精度整数。
+    plan = json.loads(text, object_pairs_hook=unique_object, parse_float=finite_number,
                       parse_constant=finite_number)
+    if isinstance(plan, list):
+        for item in plan:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("timeout"), Decimal):
+                item["timeout"] = float(item["timeout"])
+            args = item.get("args")
+            if not isinstance(args, dict):
+                continue
+            for name, value in args.items():
+                if isinstance(value, (list, dict)):
+                    raise ValueError(f"工具参数 {name} 不能是数组或对象")
+                if type(value) in (int, Decimal):
+                    if not 0 <= value < 2**64 or (
+                        isinstance(value, Decimal) and value != value.to_integral_value()
+                    ):
+                        raise ValueError(f"工具参数 {name} 必须是可精确表示的无符号整数")
+                    args[name] = int(value)
+    return plan
 
 
 def main():

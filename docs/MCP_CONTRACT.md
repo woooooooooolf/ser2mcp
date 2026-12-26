@@ -142,7 +142,7 @@ Windows 打开和重配置时同时更新一组驱动读写超时。`read_timeou
 
 ## Python 辅助客户端的动作条件
 
-当前源码中的 `scripts/mcp_cli.py` 顺序执行动作。动作的 `tool`、`args`、`timeout`（秒）、`follow_pages` 和 `require` 属于客户端。只有 `args` 会作为工具参数传入。脚本先检查整个动作数组的控制字段、所需工具和条件所用的输出 Schema。每项工具参数仍由服务在该项调用时校验。JSON 中含重复键、非有限数值或未知动作字段时会停止。
+当前源码中的 `scripts/mcp_cli.py` 顺序执行动作。动作的 `tool`、`args`、`timeout`（秒）、`follow_pages` 和 `require` 属于客户端。只有 `args` 会作为工具参数传入。脚本先检查整个动作数组的控制字段、所需工具（含续页）的输出标识、必填错误字段和条件所用的输出 Schema。`args` 内的数字在启动服务前按精确的无符号 64 位整数检查，数组与对象也会在此时拒绝。动作顶层的 `timeout` 仍可使用小数秒。具体工具的字段类型、范围和组合由服务在该项调用时校验。JSON 中含重复键、非有限数值或未知动作字段时会停止。
 
 | 动作 | 成功结果的默认预期 | 可用条件举例 |
 |---|---|---|
@@ -157,6 +157,6 @@ Windows 打开和重配置时同时更新一组驱动读写超时。`read_timeou
 
 ## 迁移与验证
 
-旧客户端直接读取 `structuredContent.data` 等字段。新版先分支检查 `ok`，再使用 `structuredContent.result.data` 或 `structuredContent.error.code`。升级后重新加载工具清单。`scripts/mcp_cli.py` 在第一条动作前检查所需工具的契约标识，遇到不匹配的旧程序会停止。协议、工具或分页错误也会停止后续动作，退出码为 1。使用旧版脚本时不要假定具备上述动作条件。
+旧客户端直接读取 `structuredContent.data` 等字段。新版先分支检查 `ok`，再使用 `structuredContent.result.data` 或 `structuredContent.error.code`。升级后重新加载工具清单。`scripts/mcp_cli.py` 在第一条动作前检查所需工具的契约标识及必填错误字段。命中旧开发构建的八字段错误结构也会停止。协议、工具或分页错误也会停止后续动作，退出码为 1。使用旧版脚本时不要假定具备上述动作条件。
 
 开发验证运行 `cargo test --locked --all-features` 和 `python -B -m unittest discover -s scripts -v`。测试独立校验真实 MCP 工具的两个 Schema、响应内容与两份 SKILL 参数表。Linux 先用 `cargo build --locked` 编译调试程序，再运行 Python 测试即可覆盖真实 CLI 与 PTY。Linux 常规测试还包含内核伪终端、分页与软件回环，实际 USB 设备与硬件流控需另行验收。

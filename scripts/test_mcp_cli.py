@@ -4,7 +4,16 @@ import json
 import unittest
 from unittest.mock import Mock, call, patch
 
-from mcp_cli import McpCli, main, validate_actions
+from mcp_cli import McpCli, main, parse_plan, validate_actions
+
+
+def output_schema():
+    names = ["code", "stage", "message", "field", "written", "consumed_bytes",
+             "chunks", "snapshot", "device_error"]
+    fields = {name: {} for name in names}
+    fields["device_error"] = {"type": ["string", "null"]}
+    return {"title": "Ser2McpResponseV1", "properties": {"error": {"$ref": "#/$defs/IoError"}},
+            "$defs": {"IoError": {"properties": fields, "required": names}}}
 
 
 class McpCliTest(unittest.TestCase):
@@ -225,7 +234,7 @@ class McpCliTest(unittest.TestCase):
     def test_contract_checked_before_first_write(self):
         actions = [{"tool": "uart_write"}, {"tool": "uart_exchange", "follow_pages": True}]
         self.client._request = Mock()
-        tools = [{"name": name, "outputSchema": {"title": "Ser2McpResponseV1"}}
+        tools = [{"name": name, "outputSchema": output_schema()}
                  for name in ("uart_write", "uart_exchange", "uart_read")]
         self.client._request.return_value = {"result": {"tools": tools}}
         self.client.check_contract(actions)
@@ -249,6 +258,21 @@ class McpCliTest(unittest.TestCase):
         self.assertEqual([c.args[0]["method"] for c in self.client._send.call_args_list],
                          ["initialize", "notifications/initialized", "tools/list"])
         self.assertIn("Ser2McpResponseV1", json.loads(output.write.call_args_list[0].args[0])["error"])
+
+    def test_same_title_with_old_or_incomplete_errors_stops_before_any_action(self):
+        actions = [{"tool": "uart_write"}, {"tool": "uart_exchange", "follow_pages": True}]
+        for alter in (lambda e: e["required"].remove("device_error"),
+                      lambda e: e["properties"].pop("device_error"),
+                      lambda e: e["properties"].pop("chunks"),
+                      lambda e: e["properties"]["device_error"].update(type="string"),
+                      lambda e: e.update(required=[{}])):
+            tools = [{"name": name, "outputSchema": output_schema()}
+                     for name in ("uart_write", "uart_exchange", "uart_read")]
+            alter(tools[-1]["outputSchema"]["$defs"]["IoError"])
+            self.client._request = Mock(return_value={"result": {"tools": tools}})
+            with self.assertRaisesRegex(RuntimeError, "device_error.*uart_read"):
+                self.client.check_contract(actions)
+            self.client._request.assert_called_once_with("tools/list", {}, timeout=15)
 
     def test_preflight_rejects_malformed_sequence(self):
         self.client._request = Mock()
@@ -381,11 +405,12 @@ class McpCliTest(unittest.TestCase):
                   "newline": {"type": "string", "enum": ["none", "crlf", "lf"]},
                   "extra": {"type": "integer", "minimum": 2, "maximum": 5},
                   "label": {"type": "string", "maxLength": 3}, "snapshot": {"type": "object"}}
-        schema = {"title": "Ser2McpResponseV1", "properties": {"result": {"$ref": "#/$defs/Result"}},
-                  "$defs": {"Result": {"properties": fields},
-                            "Reason": {"enum": ["matched", "timeout", "device_error"], "type": "string"}}}
+        schema = output_schema()
+        schema["properties"]["result"] = {"$ref": "#/$defs/Result"}
+        schema["$defs"].update({"Result": {"properties": fields},
+                                "Reason": {"enum": ["matched", "timeout", "device_error"], "type": "string"}})
         return [{"name": "uart_expect", "outputSchema": schema},
-                {"name": "uart_write", "outputSchema": {"title": "Ser2McpResponseV1"}}]
+                {"name": "uart_write", "outputSchema": output_schema()}]
 
     def test_condition_preflight_uses_the_announced_schema(self):
         tools = self.sample_schemas()
@@ -428,9 +453,40 @@ class McpCliTest(unittest.TestCase):
             make_client.assert_not_called()
             self.assertFalse(json.loads(output.write.call_args_list[0].args[0])["ok"])
 
+    def test_plan_preserves_exact_integer_arguments_without_float_rounding(self):
+        def plan(literal):
+            return parse_plan('[{"tool":"uart_send_file","args":{"max_duration_ms":'
+                              + literal + '},"timeout":0.25}]')[0]
+        for literal, expected in (("1e2", 100), ("1.0", 1), ("-0.0", 0),
+                                  ("-0.00e9999999999999999999999", 0),
+                                  ("9007199254740993.0", 2**53 + 1),
+                                  ("18446744073709551615.0", 2**64 - 1)):
+            action = plan(literal)
+            self.assertEqual(action["timeout"], 0.25)
+            self.assertEqual(action["args"]["max_duration_ms"], expected)
+            self.assertIs(type(action["args"]["max_duration_ms"]), int)
+        for literal in ("-1", "18446744073709551616", "1.00000000000000001", "1e-10000", "-1.0", "1e20000",
+                        "18446744073709551616.0", '{"nested":1.0}'):
+            with self.assertRaises(ValueError):
+                plan(literal)
+
+    def test_invalid_decimal_or_integer_is_rejected_before_earlier_actions(self):
+        prefix = '[{"tool":"uart_write","args":{"port":"mock","data":"41"}},'
+        suffix = '{"tool":"uart_send_file","args":{"max_duration_ms":'
+        for literal in ("-1", "-1.0", "18446744073709551616", "18446744073709551616.0",
+                        "1.00000000000000001"):
+            plan = prefix + suffix + literal + '}}]'
+            with self.subTest(literal=literal), patch("mcp_cli.sys.argv", ["cli", "mock", plan]), \
+                    patch("mcp_cli.sys.stdout"), patch("mcp_cli.McpCli") as launch, \
+                    self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 1)
+            launch.assert_not_called()
+        self.assertIs(parse_plan('[{"args":{"ignore_ansi":true}}]')[0]["args"]["ignore_ansi"], True)
+
     def test_reply_before_eof_survives(self):
         error = {"code": "port_busy", "stage": "open", "message": "busy", "field": "port",
-                 "written": 0, "consumed_bytes": 0, "chunks": None, "snapshot": None}
+                 "written": 0, "consumed_bytes": 0, "chunks": None, "snapshot": None, "device_error": None}
         response = {"id": 1, "result": {
             "isError": True, "structuredContent": {"ok": False, "error": error},
         }}

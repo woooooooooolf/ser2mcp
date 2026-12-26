@@ -10,6 +10,8 @@
 //! # read_timeout_ms 缺省时使用 ser2mcp 服务端默认值，也可显式传入（如 100 / 1000）做对比
 //! cargo run --locked --release --example latency_probe -- benchw COM27 [iters]            # 只测 uart_write 路径
 //! # 必须指定端口，探针会向设备发送 Linux shell 命令并清除打开时的旧输入。
+//! # 超时与仅回显继续计数，检测到覆盖、设备异常或未取余页时停止后续发送。
+//! # benchw 每次写入后在计时外查询 uart_available。
 //! # 省略可选项时使用 115200、idle_ms=300，普通模式 5 轮，bench/benchw 30 轮。
 //! # iters 允许 1..=1000000。默认运行与探针同一构建目录下的服务，可用
 //! # CARGO_BIN_EXE_ser2mcp 指定路径。启动后先检查服务版本及所需工具的输出契约。
@@ -19,7 +21,7 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, ensure};
 use rmcp::{
     ClientHandler, RmcpError, ServiceExt,
-    model::{CallToolRequestParams, Tool},
+    model::{CallToolRequestParams, JsonObject, Tool},
     transport::TokioChildProcess,
 };
 use ser2mcp::manager;
@@ -51,7 +53,7 @@ impl Mode {
                 "uart_close",
             ],
             Self::Bench => &["uart_open", "uart_exchange", "uart_close"],
-            Self::BenchWrite => &["uart_open", "uart_write", "uart_close"],
+            Self::BenchWrite => &["uart_open", "uart_write", "uart_available", "uart_close"],
         }
     }
 }
@@ -180,20 +182,55 @@ async fn connect() -> anyhow::Result<Client> {
     Ok(client)
 }
 
+// 早期开发版沿用相同标题。打开端口前同时核对当前错误字段。
+const ERROR_FIELDS: [&str; 9] = [
+    "code",
+    "stage",
+    "message",
+    "field",
+    "written",
+    "consumed_bytes",
+    "chunks",
+    "snapshot",
+    "device_error",
+];
+
+fn current_contract(schema: &JsonObject) -> bool {
+    if schema.get("title").and_then(Value::as_str) != Some("Ser2McpResponseV1") {
+        return false;
+    }
+    let Some(mut error) = schema.get("properties").and_then(|p| p.get("error")) else {
+        return false;
+    };
+    if let Some(reference) = error.get("$ref") {
+        let Some(name) = reference.as_str().and_then(|s| s.strip_prefix("#/$defs/")) else {
+            return false;
+        };
+        let Some(resolved) = schema.get("$defs").and_then(|defs| defs.get(name)) else {
+            return false;
+        };
+        error = resolved;
+    }
+    let Some(required) = error["required"].as_array() else {
+        return false;
+    };
+    let fields = &error["properties"];
+    let kinds = &fields["device_error"]["type"];
+    ERROR_FIELDS
+        .iter()
+        .all(|&key| fields[key].is_object() && required.iter().any(|field| field == key))
+        && (kinds == &json!(["string", "null"]) || kinds == &json!(["null", "string"]))
+}
+
 fn check_tools(mode: Mode, tools: &[Tool]) -> anyhow::Result<()> {
     for &name in mode.tools() {
         let tool = tools
             .iter()
             .find(|tool| tool.name == name)
             .with_context(|| format!("服务缺少工具 {name}"))?;
-        let title = tool
-            .output_schema
-            .as_ref()
-            .and_then(|schema| schema.get("title"))
-            .and_then(Value::as_str);
         ensure!(
-            title == Some("Ser2McpResponseV1"),
-            "{name} 未声明 Ser2McpResponseV1，请重新构建服务，避免使用旧版二进制"
+            tool.output_schema.as_deref().is_some_and(current_contract),
+            "{name} 缺少 Ser2McpResponseV1 或错误字段不匹配（含可空的 device_error），请使用配套构建"
         );
     }
     Ok(())
@@ -219,11 +256,12 @@ async fn call(client: &Client, name: &str, args: Value) -> anyhow::Result<Value>
     if !ok {
         let error = &envelope["error"];
         anyhow::bail!(
-            "{name} {} / {}: {} (written={})",
+            "{name} {} / {}: {} (written={}, device_error={})",
             error["code"],
             error["stage"],
             error["message"],
-            error["written"]
+            error["written"],
+            error["device_error"]
         );
     }
     anyhow::ensure!(envelope["result"].is_object(), "{name} 缺少业务结果");
@@ -344,6 +382,28 @@ fn classify_sample(response: &Value, command: &str, marker: &str) -> Sample {
     }
 }
 
+// 超时和仅回显本身是测量样本。读错、覆盖或余页则会影响下一笔命令的判定。
+fn check_sample_health(r: &Value) -> anyhow::Result<()> {
+    ensure!(
+        r["reason"] != "device_error"
+            && r.get("read_error") == Some(&Value::Null)
+            && r["draining"] == false
+            && r["open"] != false,
+        "设备不可用，停止测量，read_error={}",
+        r["read_error"]
+    );
+    ensure!(
+        r["overflow_total"] == 0 && r.get("overflow_delta").is_none_or(|n| n == 0),
+        "输入发生覆盖或缺少溢出状态，停止测量"
+    );
+    ensure!(
+        r.get("snapshot")
+            .is_some_and(|snapshot| snapshot.is_null() || snapshot["remaining_bytes"] == 0),
+        "接收快照有未取回的余页或缺少分页状态，停止测量"
+    );
+    Ok(())
+}
+
 async fn measure_exchanges(
     client: &Client,
     port: &str,
@@ -375,11 +435,7 @@ async fn measure_exchanges(
             response["overflow_delta"],
             short_text(&response, 80),
         );
-        ensure!(
-            response["reason"] != "device_error" && response["read_error"].is_null(),
-            "设备异常，停止发送，read_error={}",
-            response["read_error"]
-        );
+        check_sample_health(&response)?;
     }
     stats(
         &format!("uart_exchange {command} (idle={idle_ms}ms)"),
@@ -433,7 +489,7 @@ async fn run(client: &Client, options: &Options<'_>) -> anyhow::Result<()> {
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
     check_tools(options.mode, &tools.tools)?;
     println!(
-        "list_tools: {elapsed:.1}ms, {} 个工具，所需工具均声明 Ser2McpResponseV1",
+        "list_tools: {elapsed:.1}ms, {} 个工具，所需工具的 Ser2McpResponseV1 标识和错误字段均已核对",
         tools.tools.len()
     );
 
@@ -462,6 +518,7 @@ async fn run(client: &Client, options: &Options<'_>) -> anyhow::Result<()> {
     );
     let measured = async {
         check_open(&info, port)?;
+        check_sample_health(&info)?;
         match options.mode {
             Mode::Probe => probe(client, port, options.idle_ms, options.iters).await,
             Mode::Bench => bench_mode(client, port, options.idle_ms, options.iters).await,
@@ -505,6 +562,7 @@ async fn probe(client: &Client, port: &str, idle_ms: u64, iters: usize) -> anyho
         let t0 = Instant::now();
         let r = call(client, "uart_available", json!({"port": port})).await?;
         avail.push(t0.elapsed().as_secs_f64() * 1000.0);
+        check_sample_health(&r)?;
         if i == 0 {
             println!("  uart_available: {r}");
         }
@@ -552,10 +610,7 @@ async fn probe(client: &Client, port: &str, idle_ms: u64, iters: usize) -> anyho
     )
     .await?;
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-    ensure!(
-        r["read_error"].is_null() && r["reason"] != "device_error",
-        "最终读取时设备断开"
-    );
+    check_sample_health(&r)?;
     println!(
         "uart_read (排空上一条命令): {elapsed:.1}ms, data={}",
         short_text(&r, 120)
@@ -597,6 +652,9 @@ async fn bench_write_mode(client: &Client, port: &str, iters: usize) -> anyhow::
         );
         samples.push(elapsed);
         println!("  [{i:>2}] {elapsed:8.1}ms  written={}", command.len());
+        // 只写响应不含接收状态。核对在计时区间之外，不将状态查询计入写入延迟。
+        let state = call(client, "uart_available", json!({"port": port})).await?;
+        check_sample_health(&state)?;
     }
     stats("uart_write 汇总（MCP+写入净开销）", &samples);
     Ok(())
@@ -690,9 +748,16 @@ mod tests {
                 .tools()
                 .iter()
                 .map(|name| {
+                    let mut fields: JsonObject = ERROR_FIELDS
+                        .into_iter()
+                        .map(|key| (key.to_owned(), json!({})))
+                        .collect();
+                    fields.insert("device_error".into(), json!({"type":["null","string"]}));
                     serde_json::from_value(json!({
                         "name": name, "inputSchema": {"type":"object"},
-                        "outputSchema": {"type":"object", "title":"Ser2McpResponseV1"}
+                        "outputSchema": {"type":"object", "title":"Ser2McpResponseV1",
+                            "properties": {"error":{"$ref":"#/$defs/IoError"}},
+                            "$defs":{"IoError":{"required":ERROR_FIELDS,"properties":fields}}}
                     }))
                     .unwrap()
                 })
@@ -703,6 +768,24 @@ mod tests {
             let mut legacy = close.output_schema.take().unwrap();
             tools.push(close);
             assert!(check_tools(mode, &tools).is_err());
+            for change in ["missing", "optional", "wrong_type"] {
+                let mut altered = (*legacy).clone();
+                let error = &mut altered.get_mut("$defs").unwrap()["IoError"];
+                match change {
+                    "missing" => {
+                        error["properties"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("device_error");
+                    }
+                    "optional" => {
+                        error["required"].as_array_mut().unwrap().pop();
+                    }
+                    _ => error["properties"]["device_error"]["type"] = json!("string"),
+                }
+                tools.last_mut().unwrap().output_schema = Some(altered.into());
+                assert!(check_tools(mode, &tools).is_err());
+            }
             std::sync::Arc::make_mut(&mut legacy).insert("title".into(), json!("legacy"));
             tools.last_mut().unwrap().output_schema = Some(legacy);
             assert!(check_tools(mode, &tools).is_err());
@@ -754,6 +837,31 @@ mod tests {
             response["data"] = json!(marker);
             assert_eq!(classify_sample(&response, &sent, &marker), Sample::Success);
         }
+    }
+
+    #[test]
+    fn continue_only_while_the_receive_stream_is_intact() {
+        let baseline = json!({"read_error":null,"reason":"timeout","draining":false,
+            "overflow_delta":0,"overflow_total":0,"snapshot":null});
+        check_sample_health(&baseline).unwrap();
+        for (key, value) in [
+            ("overflow_delta", json!(1)),
+            ("overflow_total", json!(1)),
+            ("reason", json!("device_error")),
+            ("open", json!(false)),
+            ("read_error", json!("offline")),
+            ("draining", json!(true)),
+            ("snapshot", json!({"remaining_bytes":1})),
+        ] {
+            let mut r = baseline.clone();
+            r[key] = value;
+            assert!(check_sample_health(&r).is_err(), "{key}");
+        }
+        let mut echo = baseline;
+        echo["reason"] = json!("idle");
+        echo["data"] = json!("echo only");
+        echo["snapshot"] = json!({"remaining_bytes":0});
+        check_sample_health(&echo).unwrap();
     }
 
     #[test]

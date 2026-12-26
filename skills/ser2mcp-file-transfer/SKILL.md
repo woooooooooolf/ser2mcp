@@ -7,9 +7,9 @@ description: 使用 ser2mcp 经 UART/COM 串口发送本地文件或固件。用
 
 ## 确认服务能力
 
-先看当前连接的 `tools/list`。新版工具的 `outputSchema.title` 为 `Ser2McpResponseV1`。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
+先看当前连接的 `tools/list`。确认所需工具的 `outputSchema.title` 为 `Ser2McpResponseV1`，错误对象声明下文九个必填字段，其中 `device_error` 允许字符串或 null。缺少该字段的同名旧开发程序须使用配套 SKILL。`isError=false`、`structuredContent.ok=true` 时从 `structuredContent.result` 读取业务字段。下文省略 `result.` 前缀。检查 `reason` 和两端实际进度，不能只看 `ok`。
 
-`isError=true`、`structuredContent.ok=false` 时读取 `structuredContent.error` 的 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks` 和 `snapshot`。协议错误、超时或取消也可能没有工具结果。收到错误时先核对设备，不自动重发。
+`isError=true`、`structuredContent.ok=false` 时读取 `structuredContent.error` 的 `code`、`stage`、`message`、`field`、`written`、`consumed_bytes`、`chunks`、`snapshot` 和 `device_error`。协议错误、超时或取消也可能没有工具结果。收到错误时先核对设备，不自动重发。
 
 V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredContent`，不接受 `expected_raw_bytes`，也没有接收分页。使用旧程序时请使用配套发布包的 SKILL，确保源文件稳定，避免在文件准备期间关闭重开。不要仅凭版本号判断能力。
 
@@ -35,7 +35,7 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 - 只发送稳定文件，必要时使用不会被其他进程改写的副本。把 `uart_send_estimate.file_size` 作为 `expected_raw_bytes` 传入，base64 也传编码前长度。若板端按线上长度接收，原始模式用该值，Base64 用包括换行的 `est_sent_bytes`。串口输出不能替代用户授权。
 - 先调用 `uart_send_estimate`，向用户说明预计字节数和耗时，再调用一次 `uart_send_file`；不要循环调用 `uart_write`。
 - `uart_send_file` 只在 MCP 请求中传递文件路径，由服务端读取并分片发送；单条 stdio 输入消息 `16 MiB` 限制不是文件总大小上限，不要把文件内容嵌入工具参数。
-- `uart_send_file` 默认同步阻塞至结束。预计为长传输（例如至少 30 秒）或宿主并发能力未知时，默认显式设置 `max_duration_ms` 自动止损；不要把取消或短时限当作常规分段机制。
+- `uart_send_file` 默认同步阻塞至结束。预计为长传输（例如至少 30 秒）或宿主并发能力未知时，根据估算显式设置 `max_duration_ms` 并为宿主超时留出余量。不要把取消或短时限当作常规分段机制。
 - 根据对端缓冲能力选择 `chunk_size`，不确定时从默认值 256 开始；无流控时宁小勿大。
 - 把 `reason` 解释为服务器端结束状态，不解释为对端完整接收。
 - 传输完成后在对端核对字节数和解码后哈希；只有对账一致才能确认端到端完整性。
@@ -84,15 +84,21 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 | 参数 | 选择规则 |
 |---|---|
-| `expected_raw_bytes` | 可选，非负整数，传估算的 `file_size`。打开文件时长度不符会在第一片写入前拒绝。 |
+| `expected_raw_bytes` | 可选，0 到 18446744073709551615，传估算的 `file_size`。打开文件时长度不符会在第一片写入前拒绝。 |
 | `mode="text"` | 原样发送文件字节。适合原始二进制或对端按长度接收；不要把名称理解为 UTF-8 转码。 |
 | `mode="base64"` | 连续编码整个文件，padding 仅在 EOF；每 76 字符换行，末尾补 `\n`。适合文本安全通道或 icanon 行缓冲。 |
 | `chunk_size` | 原始文件分片大小，默认 256，范围 `1..=1 MiB`。应不大于对端可安全接收的缓冲；base64 输出约为原始数据的 1.34 倍并含换行。 |
-| `gap_ms` | 每片后等待的毫秒数，含最后一片。默认 0，最大 60000。仅在设备处理能力低于串口持续输入速率时增加。 |
-| `max_duration_ms` | 可选自动止损时限，默认不限制。长传输或宿主并发能力未知时默认显式设置；达到后在检查点返回部分进度。 |
+| `gap_ms` | 只在相邻非空输出片之间等待的毫秒数，末片之后不等待。默认 0，最大 60000。仅在设备处理能力低于串口持续输入速率时增加。 |
+| `max_duration_ms` | 可选，1 到 18446744073709551615 毫秒。默认不限制。到期后停止提交新的写入，可能返回不足一片的进度。 |
 | `baudrate` | 只用于估算，默认 115200；应与实际串口波特率一致。 |
 
-耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + est_chunks × gap_ms`。`max_duration_ms` 从进入发送循环开始计时。宿主超时还要另外预留排队、打开文件和返回时间。发送在分片或间隔检查点停止，无法强制打断阻塞中的文件读取、写入或 flush。最后一片写完后的等待也可能触发 `duration_limit`。
+工具参数按十进制原文精确判断整数。`1.0` 和 `1e2` 可用，非整数会被拒绝。大整数使用能保留完整有效位的客户端。stdio 的 JSON 请求每行最多 16 MiB，含行尾。
+
+耗时按 8N1 估算，`est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + max(est_chunks - 1, 0) × gap_ms`。`est_chunks` 按非空输出片计。Base64 收尾的补位或换行可独立成片，空文件和单输出片均无等待。
+
+`max_duration_ms` 从活动传输开始计时。宿主超时还需预留排队、打开文件和返回时间。每个服务实例最多同时准备 8 个文件，已取消的打开操作实际结束后才释放名额。文件发送即使未设时限也分段提交驱动，每次写入前检查时限、取消和断线。每段按波特率及帧宽估算，目标为 25 毫秒与剩余时限的较小值，最少一字节。低波特率、文件读取、流控、驱动写入和刷新可令调用超出时限，无法强制中断。
+
+Windows 的 `read_timeout_ms` 同时设置驱动写总超时常量和不超过 100 毫秒的读兜底。设为 0 时立即读且不设写总时限。不要用它代替传输时限。
 
 1 MiB 文件在 115200、8N1、`gap_ms=0` 下，text 估算约 91 秒，base64 约 123 秒，另需预留刷新和调度时间。仓库的 ZCode 清单设置了 `timeoutMs=90000`。若宿主将它用作单次调用时限，两种传输都超出预算。先核对宿主配置和 `uart_send_estimate`。
 
@@ -110,15 +116,15 @@ V1.0.2 预编译程序没有该输出契约，业务字段直接在 `structuredC
 
 ## 解释发送结果
 
-- `reason="completed"`：服务器发送循环已把全部输出字节写入串口驱动；仍需对端对账。
+- `reason="completed"` 表示已完成全部刷新和源文件结尾检查，仍需对端对账。末次写入或刷新期间的时限到达、迟到的取消不会推翻已完成的发送。`uart_send_cancel.cancelled=true` 只确认发出过请求，最终记录查 `uart_available.send`。
 - `reason="duration_limit"`：调用方显式设置的 `max_duration_ms` 到达，发送在检查点停止。检查 `sent_bytes` 和对端残留；不要把部分 base64 数据当成可直接续接的完整编码流。
 - 使用 `scripts/mcp_cli.py` 时，文件动作默认要求 `reason="completed"`。如需核对写入量，可在动作顶层加 `require`，例如原始 5 字节文件指定 `"require":{"sent_bytes":5,"device_error":null,"overflow_delta":0}`。未满足时脚本停止，查看 `error.result` 中的进度。该条件只控制后续动作，不能撤回当前发送，也不能替代对端对账。
 - `reason="cancelled"`：由 `uart_send_cancel`、目标端口的 `uart_close`，或宿主实际发送的客户端取消通知中止。MCP 请求被取消时，宿主可能收不到该调用的结果，可在连接仍在时查 `uart_available.send`。停止等待、结束 Agent 任务或客户端超时本身不保证服务器收到取消。检查对端残留并清理后再决定是否重发。
 - `reason="device_error"`：读线程检测到致命错误，如设备断开。即使写调用曾成功，也不要认为设备收到数据；查看 `device_error` 并停止对账假设。
-- 中途写入或文件读取失败以工具错误返回。根据错误信息和 `uart_available.send` 复核进度，核对对端残留后再决定是否重发。
+- 驱动写入或刷新失败时保留 `write_failed` 或 `flush_failed`。若此时也已观察到断线，`error.device_error` 会同时提供诊断。文件读取或驱动故障的 `send.last_reason` 为 `error`。核对 `error.written`、`error.chunks` 和对端残留，不自动重发。
 - `raw_bytes`：原文件总字节数。
 - `sent_bytes` 统计驱动已接受的字节，包括失败分片内已写入的部分。flush 失败时，设备收到多少仍然未知。base64 下还包含编码和换行。
-- `chunks` 只统计完整写入并成功 flush 的输出分片。
+- `chunks` 只统计完整写入并成功刷新（flush）的非空输出片。片内多次驱动操作不会额外增加片数或等待。
 - `overflow_delta` / `overflow_total`：从发送开始到生成返回时，读线程已观察到的上行环形缓冲覆盖快照。串口驱动或线路中的尾部字节可能在返回后继续推高计数；即使返回 0，也要用随后的 `uart_available` / `uart_read` 获取最新 `overflow_total`。这些字段不是下行传输完整性证明。
 
 检查 `initialize` 返回的 `instructions` 或 `tools/list` 中 `uart_send_file` 的描述，确认明确支持独立端口并行。`Ser2McpResponseV1` 只标识返回结构。确认支持后，在同一服务实例中可让 A 发送文件、B 同时交互或发送另一个文件。避免并发使用同一物理端口的多个别名。宿主须支持并发调用，调度和驱动仍可能造成延迟。用目标端口的 `uart_available` 查看 `send.active`、`sent_bytes`、`total_bytes`、`chunks` 和 `last_reason`。严格串行且持续等待当前调用的宿主无法同时查询或取消，长传输应事前估算并显式设置 `max_duration_ms`。宿主停止等待后，若还能访问同一服务，先查进度再决定是否取消。
