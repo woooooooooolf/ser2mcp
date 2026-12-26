@@ -13,7 +13,7 @@
 //! - 同一连接内的读写、交换、配置、匹配与文件发送有序执行。关闭一经开始，后续
 //!   排队的普通 I/O/配置及仍在等输入的请求会中止，已提交的驱动写入不能撤回；
 //! - available/clear/cancel 不进入队列，可在文件发送期间查询、清缓冲或请求取消；
-//! - 文件发送每片检查点检测：可选时限、取消标志（uart_send_cancel / uart_close）、
+//! - 文件发送在片间及片内每次驱动写入前检查可选时限、取消标志（uart_send_cancel / uart_close）、
 //!   客户端取消令牌、端口是否仍打开、读线程致命错误（设备物理断开等）。
 
 use std::collections::HashMap;
@@ -312,23 +312,23 @@ pub struct SendProgress {
     pub sent_bytes: u64,
     /// 本次发送的原始文件字节数（base64 模式为编码前字节数）。
     pub total_bytes: u64,
-    /// 已完成的发送片数。
+    /// 完整写入并刷新成功的非空输出片数，片内驱动调用不另计。
     pub chunks: u64,
 }
 /// `uart_send_file` 的返回统计。
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendFileOutcome {
-    /// 结束原因：completed（全部输出已写入串口驱动）/ duration_limit（显式时限
+    /// 结束原因：completed（输出已刷新且源文件结尾检查通过）/ duration_limit（显式时限
     /// 到达）/ cancelled（被 `uart_send_cancel`、`uart_close` 或客户端取消通知
     /// 中止）/ device_error（读线程致命错误，如串口设备物理断开）。
     #[schemars(extend("enum" = ["completed", "duration_limit", "cancelled", "device_error"]))]
     pub reason: String,
     /// 原始文件字节数（base64 模式下为编码前字节数）。
     pub raw_bytes: u64,
-    /// 实际写入串口的字节数（base64 模式含换行）。
+    /// 驱动已接受的输出字节数，含未完成片的已写部分及 Base64 换行。
     pub sent_bytes: u64,
-    /// 已完成的发送片数。
+    /// 完整写入并刷新成功的非空输出片数，片内驱动调用不另计。
     pub chunks: u64,
     /// 总耗时（毫秒）。
     pub elapsed_ms: u64,
@@ -573,32 +573,29 @@ fn write_locked(
     let mut accepted = 0;
     while accepted < data.len() {
         check().map_err(|e| e.at(ErrorStage::Write).after_write(accepted))?;
-        let n = port.write(&data[accepted..]).map_err(|error| {
-            IoError::new(
-                ErrorCode::WriteFailed,
-                ErrorStage::Write,
-                format!("写入失败: {error}"),
-            )
-            .after_write(accepted)
-        })?;
-        if n == 0 {
-            return Err(IoError::new(
-                ErrorCode::WriteFailed,
-                ErrorStage::Write,
-                "写入失败: 串口返回 0 字节",
-            )
-            .after_write(accepted));
-        }
-        accepted += n;
+        accepted +=
+            write_some(port.as_mut(), &data[accepted..]).map_err(|e| e.after_write(accepted))?;
     }
-    // 已接受完整数据时仍要完成 flush，失败时保留驱动已接受的全部字节。
+    flush_driver(port.as_mut()).map_err(|e| e.after_write(accepted))?;
+    Ok(accepted)
+}
+
+// 普通命令和文件共用单次系统调用的诊断，进度和终态由各自的调用方结算。
+fn write_some(port: &mut dyn SerialPort, data: &[u8]) -> Result<usize, IoError> {
+    let failed = |message| IoError::new(ErrorCode::WriteFailed, ErrorStage::Write, message);
+    match port.write(data) {
+        Ok(0) => Err(failed("写入失败: 串口返回 0 字节".into())),
+        Ok(n) => Ok(n),
+        Err(error) => Err(failed(format!("写入失败: {error}"))),
+    }
+}
+
+fn flush_driver(port: &mut dyn SerialPort) -> Result<(), IoError> {
     port.flush().map_err(|error| {
         IoError::new(
             ErrorCode::FlushFailed,
             ErrorStage::Flush,
             format!("flush 失败: {error}"),
         )
-        .after_write(accepted)
-    })?;
-    Ok(accepted)
+    })
 }

@@ -3,6 +3,7 @@ use super::*;
 
 mod blocking;
 mod concurrency;
+mod file_boundaries;
 mod lifecycle;
 mod reception;
 
@@ -140,8 +141,12 @@ async fn failed_file_writes_report_accepted_bytes_and_completed_chunks() {
 async fn dropping_a_sender_publishes_final_state() {
     let m = SerialManager::new();
     attach(&m, Behavior::Normal);
-    let mut tx =
-        Box::pin(request(&m).send_chunks(std::iter::once(Ok(b"abc".to_vec())), 3, 2000, None));
+    let mut tx = Box::pin(request(&m).send_chunks(
+        [Ok(b"abc".to_vec()), Ok(b"DEF".to_vec())].into_iter(),
+        6,
+        2000,
+        None,
+    ));
     poll_pending(tx.as_mut()).await;
     mock::wait_until(|| m.available("mock").send.chunks == 1).await;
     assert!(m.available("mock").send.active);

@@ -48,6 +48,7 @@ pub(super) struct SentFile {
     pub mode: SendMode,
     #[schemars(range(min=1,max=crate::sendfile::MAX_CHUNK_SIZE))]
     pub chunk_size: usize,
+    /// 相邻非空输出片之间的等待毫秒数。末片之后不等待。
     #[schemars(range(max=manager::MAX_SEND_GAP_MS))]
     pub gap_ms: u64,
     #[schemars(range(min = 1))]

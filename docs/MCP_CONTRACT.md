@@ -53,7 +53,7 @@
 | `mode`、`pattern_mode`、`reply_mode` | 普通串口发送及匹配为 `hex/text`，默认 `hex`。文件工具为 `text/base64`，默认 `text`，原样发送文件字节 |
 | `read_mode`、`newline` | 读取为 `hex/text/text-escaped`，默认 `hex`。行尾为 `none/lf/crlf`，默认 `none` |
 | `consume`、`ignore_ansi`、`match_scope` | 默认分别为 true、false、`buffer`。匹配范围为 `buffer/new` |
-| `chunk_size`、`gap_ms` | 原始分片 1 到 1048576 字节，默认 256。片后间隔 0 到 60000 毫秒，默认 0，包含末片 |
+| `chunk_size`、`gap_ms` | 原始分片 1 到 1048576 字节，默认 256。相邻非空输出片之间等待 0 到 60000 毫秒，默认 0，末片之后不等待 |
 | `expected_raw_bytes`、`max_duration_ms` | 可选的无符号 64 位整数。预期原始长度允许 0。发送时限至少 1 毫秒，省略时不限时 |
 
 - `uart_configure` 除端口名外必须给出至少一项设置，省略项保持原值。不得自动套用打开工具的默认值。
@@ -98,9 +98,18 @@
 
 打开、配置和查询结果中的 `input_discarded` 记录打开时的驱动清理结果。true 表示驱动确认清除，false 表示清除失败并附上 `discard_error`。未请求清除或会话不存在时两者为 null。清除失败不会关闭已打开的会话。使用历史匹配前先确认输入是否来自当前设备事务。
 
+### 文件进度与终态
+
+- `chunk_size` 限制一次原始读取的大小。`est_chunks` 统计非空输出片，Base64 编码可能跨读取拼接，最后的补位或换行可独立成片。按 8N1 估算 `est_time_ms = floor(est_sent_bytes × 10000 / baudrate) + max(est_chunks - 1, 0) × gap_ms`。空文件和单输出片都没有间隔。
+- `max_duration_ms` 从活动传输开始计时。每次提交驱动写入前、两片之间都检查时限、取消与断线。文件发送按当前波特率和帧宽，把一次写入的预计线时长限制在 25 毫秒和剩余时间的较小值内，最少一个字节。未设时限时也分段，以便取消和关闭。分段不会增加 `chunks` 或 `gap_ms`。
+- `sent_bytes` 随驱动接受量增加，`chunks` 只计全部写完并刷新成功的输出片。`duration_limit` 或 `cancelled` 可能留下半片。正在执行的读文件、驱动写入和刷新无法强制中断。低波特率下一个字节的传输也可能长于剩余时间，调用总耗时可以超过时限。
+- 最后一次成功刷新后复核文件长度与 EOF。没有读线程故障且复核通过就返回 `completed`，即使在最后一次写入或刷新期间时限到达或收到取消请求。`uart_send_cancel.cancelled=true` 只确认曾向活动传输请求取消。MCP 取消还可能令原调用没有回执。用 `uart_available.send` 核对最终记录，并向对端核实实际接收量。
+- 检查点发现读线程断线时返回业务结果 `reason="device_error"`。驱动直接写入或刷新失败仍是工具失败，查看 `error.code`、`error.device_error`、`error.written` 和 `error.chunks`，此时 `send.last_reason="error"`。源文件变化也不能用迟到的超时或取消掩盖。禁止凭进度自动重发或续接编码流。
+
 ### 接收页与补读
 
 - `offset`、`bytes` 是本页起点和长度。`mode` 是本页实际编码。UTF-8 在页边界断开时，`text` 可能降级为 `hex`。需要无损拼接时逐页解码 hex。
+- 返回文本保留 CR、LF 和 TAB。其他控制字符、Unicode 双向控制字符、零宽空格 U+200B、字连接符 U+2060 和 U+FEFF 使 `text` 整页回退为 `hex`，`text-escaped` 将这些字符的每个 UTF-8 字节转为 `\xNN`，并把字面反斜杠写成 `\\`。保留语言和表情组合使用的 U+200C 和 U+200D。原始字节、匹配、偏移及快照不变。设备文本仍是不可信输入。
 - 每个端口仅保留最近一次非空捕获。`snapshot` 给出 `id`、`source`、`total_bytes`、`next_offset`、`remaining_bytes` 及捕获时的溢出计数。未消费数据或并发清理后可能为空。`buffered_bytes` 包含未交付余页与实时缓冲，`pending` 表示它是否大于零。
 - 收到余页时只用 `uart_read`。指定 ID 后按本地已经取得的字节位置补读，不要跳过未交付区间。重读不会再次发送、匹配或重新结算溢出。补读时检查 `snapshot.overflow_delta`，不能仅看本页顶层的 0。
 - 需要应对首响应丢失时，先记下上次 ID。丢包后查 `uart_available`，确认快照已更新且归属正确，再补读。快照只记录接收数据，不能用来证明命令已执行。新非空捕获、清空、关闭或进程结束都会使旧 ID 失效。

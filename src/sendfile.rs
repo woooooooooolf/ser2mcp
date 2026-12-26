@@ -66,7 +66,7 @@ pub struct Estimate {
     /// 分片大小（原始字节）。
     #[schemars(range(min = 1, max = MAX_CHUNK_SIZE))]
     pub chunk_size: usize,
-    /// 每片写完后的间隔（毫秒），包括最后一片。
+    /// 两个非空输出片之间的间隔（毫秒）。末片之后不等待。
     #[schemars(range(max = crate::manager::MAX_SEND_GAP_MS))]
     pub gap_ms: u64,
     /// 波特率。
@@ -115,7 +115,7 @@ pub fn estimate(
         SendMode::Text => (
             u128::from(file_size),
             raw_chunks,
-            "text: sent = file_size; chunks = ceil(file_size/chunk_size); time_ms = floor(sent × 10000 / baudrate) + chunks × gap_ms",
+            "text: sent = file_size; chunks = ceil(file_size/chunk_size); time_ms = floor(sent × 10000 / baudrate) + max(chunks - 1, 0) × gap_ms",
         ),
         SendMode::Base64 => {
             let enc = u128::from(file_size).div_ceil(3) * 4;
@@ -123,7 +123,7 @@ pub fn estimate(
             (
                 enc + newlines,
                 estimate_base64_chunks(file_size, chunk_size as u64),
-                "base64: sent = ceil(file_size/3)×4 + 换行数; chunks = 实际编码写入片数（含末尾收尾/换行片）; time_ms = floor(sent × 10000 / baudrate) + chunks × gap_ms",
+                "base64: sent = ceil(file_size/3)×4 + 换行数; chunks = 实际编码写入片数（含末尾收尾/换行片）; time_ms = floor(sent × 10000 / baudrate) + max(chunks - 1, 0) × gap_ms",
             )
         }
     };
@@ -136,7 +136,7 @@ pub fn estimate(
         )
     };
     let time_ms = (sent_bytes * 10_000 / u128::from(baudrate))
-        .checked_add(u128::from(chunks) * u128::from(gap_ms))
+        .checked_add(u128::from(chunks.saturating_sub(1)) * u128::from(gap_ms))
         .ok_or_else(overflow)?;
     Ok(Estimate {
         file_size,
@@ -220,36 +220,57 @@ impl ChunkIter {
         self.raw_bytes
     }
 
-    // 首片前复核排队期间的变动。最后一片后检查 EOF，绝不把约定范围外的字节送给驱动。
-    fn read_full(&mut self) -> Result<Option<Vec<u8>>, IoError> {
-        if self.remaining == self.raw_bytes || self.remaining == 0 {
-            let len = self
-                .file
-                .metadata()
-                .map_err(|e| file_read_failed(format!("复核文件长度失败: {e}")))?
-                .len();
-            if len != self.raw_bytes {
-                return Err(file_changed(format!(
-                    "源文件长度变化，预期 {} 字节，当前 {len} 字节",
-                    self.raw_bytes
-                )));
-            }
+    fn verify_length(&self) -> Result<(), IoError> {
+        let len = self
+            .file
+            .metadata()
+            .map_err(|e| file_read_failed(format!("复核文件长度失败: {e}")))?
+            .len();
+        if len != self.raw_bytes {
+            return Err(file_changed(format!(
+                "源文件长度变化，预期 {} 字节，当前 {len} 字节",
+                self.raw_bytes
+            )));
         }
+        Ok(())
+    }
+
+    fn verify_eof(&mut self) -> Result<(), IoError> {
+        self.verify_length()?;
+        // 某些系统伪文件报告为零长度普通文件，实际仍能读到内容。
+        let mut extra = [0];
+        if self
+            .file
+            .read(&mut extra)
+            .map_err(|e| file_read_failed(format!("检查文件结尾失败: {e}")))?
+            != 0
+        {
+            return Err(file_changed(format!(
+                "源文件内容超过约定的 {} 字节",
+                self.raw_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// 只在成功刷新一个输出片后调用。不预读下一片。Base64 的最后一次原始读取
+    /// 之后还可能有 padding 和换行，须等到编码器确已收尾再复核 EOF。
+    pub(crate) fn confirm_final_output(&mut self) -> Result<bool, IoError> {
+        if self.remaining != 0 || (self.mode == SendMode::Base64 && !self.done) {
+            return Ok(false);
+        }
+        self.verify_eof()?;
+        self.done = true;
+        Ok(true)
+    }
+
+    fn read_full(&mut self) -> Result<Option<Vec<u8>>, IoError> {
         if self.remaining == 0 {
-            // 某些系统伪文件报告为零长度普通文件，实际仍能读到内容。
-            let mut extra = [0];
-            if self
-                .file
-                .read(&mut extra)
-                .map_err(|e| file_read_failed(format!("检查文件结尾失败: {e}")))?
-                != 0
-            {
-                return Err(file_changed(format!(
-                    "源文件内容超过约定的 {} 字节",
-                    self.raw_bytes
-                )));
-            }
+            self.verify_eof()?;
             return Ok(None);
+        }
+        if self.remaining == self.raw_bytes {
+            self.verify_length()?;
         }
         let n = self.remaining.min(self.chunk_size as u64) as usize;
         let mut data = vec![0; n];
@@ -522,6 +543,25 @@ mod tests {
         assert_eq!(e.est_sent_bytes, 5);
         assert_eq!(e.est_chunks, 2); // 编码片 + 末尾换行片
         assert_eq!(e.est_time_ms, 0); // 5*10/115200*1000 = 0.43 → 0
+    }
+
+    #[test]
+    fn estimates_count_gaps_only_between_nonempty_output_chunks() {
+        for mode in [SendMode::Text, SendMode::Base64] {
+            for size in [0, 1, 2, 3, 4, 5, 56, 57, 58, 114, 115, 257] {
+                for chunk in [1, 2, 3, 4, 57, 256] {
+                    let output = chunks_of(&vec![0x55; size], mode, chunk);
+                    let count = output.len() as u64;
+                    let bytes = output.iter().map(|c| c.len() as u64).sum::<u64>();
+                    let e = estimate(mode, size as u64, chunk, 71, 115200).unwrap();
+                    assert_eq!((e.est_chunks, e.est_sent_bytes), (count, bytes));
+                    assert_eq!(
+                        e.est_time_ms,
+                        bytes * 10000 / 115200 + count.saturating_sub(1) * 71
+                    );
+                }
+            }
+        }
     }
 
     #[test]

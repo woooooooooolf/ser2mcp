@@ -486,10 +486,10 @@ pub(super) struct SendFileArgs {
     pub mode: SendMode,
     #[serde(default)]
     pub chunk_size: Chunk,
-    /// 每个输出分片之后的间隔，包含最后一片。
+    /// 相邻两个非空输出片之间的间隔。最后一片之后不等待。
     #[serde(default)]
     pub gap_ms: Gap,
-    /// 可选时限，省略表示不限时。文件发送在检查点停止。
+    /// 从开始传输计时。到期后不再提交新的写入，无法强制中断在途驱动调用或文件读取。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "DurationLimit")]
     pub max_duration_ms: Option<DurationLimit>,
@@ -504,6 +504,7 @@ pub(super) struct SendEstimateArgs {
     pub mode: SendMode,
     #[serde(default)]
     pub chunk_size: Chunk,
+    /// 相邻非空输出片之间的等待毫秒数，末片之后不计等待。
     #[serde(default)]
     pub gap_ms: Gap,
     #[serde(default)]

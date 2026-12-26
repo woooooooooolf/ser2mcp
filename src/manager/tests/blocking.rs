@@ -132,7 +132,12 @@ async fn dropped_file_waiter_does_not_finalize_progress_before_driver_returns() 
             let owner = m.clone();
             let tx = tokio::spawn(async move {
                 request(&owner)
-                    .send_chunks(std::iter::once(Ok(b"ABC".to_vec())), 3, 0, None)
+                    .send_chunks(
+                        [Ok(b"ABC".to_vec()), Ok(b"DEF".to_vec())].into_iter(),
+                        6,
+                        0,
+                        None,
+                    )
                     .await
             });
             bounded(a.entered).await.unwrap();

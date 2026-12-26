@@ -56,7 +56,9 @@ const INSTRUCTIONS: &str = r##"ser2mcp：UART 串口 MCP 服务器，原样透�
 - 准备对端时，让它在 tty 模式切换后、紧邻接收命令前输出独立就绪标记；用 uart_expect 命中后再 send_file，不能在接收命令的 uart_write 返回后立刻推流。
 - reason 只表示服务器端结束状态；completed 不代表对端完整接收。base64 的 sent_bytes 包含编码和换行，不能与 raw_bytes 直接比较。
 - send_file 的 overflow 字段是生成返回时的上行缓冲快照，0 不等于最终无溢出；返回后再调用 uart_available / uart_read 确认最新 overflow_total。
-- ser2mcp 不主动发送 EOF。uart_send_file 默认同步阻塞至结束；长传输或宿主并发能力未知时，默认根据 estimate 与宿主调用超时显式设置 max_duration_ms 自动止损。发送只占用目标连接的队列。uart_available 可查进度，uart_send_cancel 可中止活动传输。uart_clear 也能并发执行，会丢弃该连接的缓冲和快照。
+- gap_ms 只在相邻非空输出片之间等待，末片刷新且源文件校验通过后即完成。ser2mcp 不主动发送 EOF。
+- uart_send_file 同步返回。可设 max_duration_ms，片内每次写入前也检查时限。阻塞中的文件读取、写入和刷新不能强制中断，请给宿主超时留余量。
+- 发送只占用目标连接的队列。uart_available 可查进度，uart_send_cancel 可中止活动传输。uart_clear 也能并发执行，会丢弃该连接的缓冲和快照。
 - uart_close 会先中止本连接的排队请求、文件准备、输入等待和活动发送，再等待驱动退出。回收期间即使 open=false，重开仍可能返回 port_closing。返回 closed=true 后端口保持关闭，uart_write 等不会自动重开，必须显式 uart_open。
 
 详细决策与故障处理见 ser2mcp-usage SKILL；文件/固件传输见 ser2mcp-file-transfer SKILL。"##;
@@ -144,13 +146,13 @@ impl Ser2Mcp {
             ));
             routes.add_route(route(
                 "uart_send_estimate",
-                "估算 uart_send_file 的传输字节数与耗时（path 必填；无需打开串口，baudrate 默认 115200）。建议把 file_size 作为 uart_send_file 的 expected_raw_bytes。",
+                "估算 uart_send_file 的传输字节数与耗时（path 必填；无需打开串口，baudrate 默认 115200）。按 8N1 估算，gap_ms 只计相邻非空输出片之间的等待。建议把 file_size 作为 uart_send_file 的 expected_raw_bytes。",
                 Access::Inspect,
                 Ser2Mcp::uart_send_estimate,
             ));
             routes.add_route(route(
                 "uart_send_file",
-                "按目标连接的入队顺序打开并发送本地普通文件，其他串口可并行。排队和打开不计入发送时限。先确认路径与目标设备均在用户授权范围内，服务端不限制目录。传入估算的 file_size 作为 expected_raw_bytes 防止长度不符。仅发送打开时的内容范围，不主动发 EOF。可设 max_duration_ms 在检查点止损，取消或断线保留进度。完成后查溢出，并用对端解码后长度和哈希确认。",
+                "按目标连接的入队顺序打开并发送本地普通文件，其他串口可并行。排队和打开不计入发送时限。先确认路径与目标设备均在用户授权范围内，服务端不限制目录。传入估算的 file_size 作为 expected_raw_bytes 防止长度不符。仅发送打开时的内容范围，不主动发 EOF。gap_ms 仅在相邻非空输出片间等待。片内每次写入前也检查 max_duration_ms，不能中断在途系统调用。取消或断线保留进度。完成后查溢出，并用对端解码后长度和哈希确认。",
                 Access::Mutate,
                 Ser2Mcp::uart_send_file,
             ));

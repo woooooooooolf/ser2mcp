@@ -32,6 +32,7 @@ pub(crate) enum Behavior {
     Error,
     ShortThenError,
     ShortThenErrorAndDisconnect,
+    ShortEveryWrite,
     ShortThenDisconnect,
     QueryError,
     WriteZero,
@@ -107,6 +108,7 @@ impl io::Write for FakePort {
                 return Err(io::Error::other("simulated timeout"));
             }
             Behavior::ShortThenError | Behavior::ShortThenErrorAndDisconnect => 2.min(data.len()),
+            Behavior::ShortEveryWrite => 8.min(data.len()),
             Behavior::ShortThenDisconnect => {
                 self.status.fail("mock disconnected".into());
                 2.min(data.len())
